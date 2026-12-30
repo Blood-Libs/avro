@@ -1,5 +1,7 @@
 # `avro` — Pure Blood Apache Avro 1.11 Library
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/avro.svg)](https://bloodpkg.org/pkg/blood-libs/avro/)
+
 A pure Blood (`v0.0.26`) implementation of the **Apache Avro 1.11** data serialization system:
 flat-arena schema graph & validator, Parsing Canonical Form (PCF), 64-bit Rabin fingerprinting,
 Single-Object Encoding (`0xC3 0x01`), binary and JSON datum codecs, full schema evolution /
