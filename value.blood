@@ -1,0 +1,523 @@
+/// Apache Avro 1.11 dynamic value model, logical type helpers, and strict schema validator.
+namespace avro
+
+/// Dynamic Apache Avro 1.11 datum value.
+///
+/// Mirrors all 14 Avro data types. Logical types (`decimal`, `uuid`, `date`, `time-millis`,
+/// `time-micros`, `timestamp-millis`, `timestamp-micros`, `local-timestamp-millis`,
+/// `local-timestamp-micros`, `duration`) are represented by their underlying Avro values
+/// (`Bytes`/`Fixed`, `String`/`Bytes`/`Fixed`, `Int`, `Long`, `Fixed(12)`), with ergonomic
+/// helper functions in this module.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Boolean(bool),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    Bytes(Vec<u8>),
+    String(str),
+    Fixed(Vec<u8>),
+    Enum(u32, str),
+    Union(u32, Value),
+    Array(Vec<Value>),
+    Map(Vec<(str, Value)>),
+    Record(Vec<(str, Value)>),
+}
+
+/// Avro `duration` logical type: 3 unsigned 32-bit little-endian integers `(months, days, millis)`
+/// stored inside a 12-byte `fixed` value.
+@derive(Copy, Eq, Show)
+pub struct Duration {
+    pub months: u32,
+    pub days: u32,
+    pub millis: u32,
+}
+
+/// Constructs a `Duration` from `(months, days, millis)`.
+@inline
+pub fn Duration.new(months: u32, days: u32, millis: u32) -> Duration {
+    Duration { months, days, millis }
+}
+
+/// Encodes `d` into a 12-byte Avro `Value.Fixed` (three little-endian `u32` values).
+pub fn Duration.to_fixed_value(d: Duration) -> Value {
+    let out: Vec<u8> = Vec.with_capacity<u8>(12u64)
+    out.push_u32_le(d.months)
+    out.push_u32_le(d.days)
+    out.push_u32_le(d.millis)
+    .Fixed(move out)
+}
+
+/// Decodes a 12-byte `Value.Fixed` (or `Value.Bytes`) into a `Duration`.
+pub fn Duration.from_value(v: Value) -> Duration fails { AvroError } {
+    match v {
+        .Fixed(bytes) | .Bytes(bytes) => {
+            if bytes.len() != 12u64 {
+                fail AvroError.ValidationError {
+                    message: "duration logical type requires exactly 12 bytes, got ${bytes.len()}",
+                }
+            }
+            let view_b: [u8] = bytes.view_of()
+            Duration {
+                months: std.bytes.load_u32_le(view_b, 0u64),
+                days: std.bytes.load_u32_le(view_b, 4u64),
+                millis: std.bytes.load_u32_le(view_b, 8u64),
+            }
+        },
+        _ => fail AvroError.ValidationError {
+            message: "expected Fixed(12) for duration logical type, found ${v.kind_name()}",
+        },
+    }
+}
+
+/// Computes the maximum decimal precision representable in a `fixed` schema of `size` bytes:
+/// `floor(log10(2^(8 * size - 1) - 1))` per the Avro 1.11 Decimal specification.
+pub fn decimal_max_precision_for_fixed(size: u32) -> u32 {
+    if size == 0u32 {
+        return 0u32
+    }
+    // log10(2) = 0.301029995663981195...
+    // For all u32 fixed sizes (up to ~536M bytes), exact integer scaling is monotonic and exact
+    // against 2^(8*size - 1) - 1.
+    let bits: u64 = (size.to_u64() * 8u64) - 1u64
+    let digits: u64 = (bits * 301029995u64) / 1000000000u64
+    digits.to_u32()
+}
+
+/// Sign-extends big-endian two's-complement decimal bytes to exactly `size` bytes for an Avro
+/// `fixed` decimal field, failing if the unscaled value does not fit in `size` bytes.
+pub fn decimal_to_fixed_bytes(be_twos_complement: [u8], size: u32) -> Vec<u8> fails { AvroError } {
+    let target: u64 = size.to_u64()
+    let len: u64 = be_twos_complement.len()
+    if len == 0u64 {
+        return Vec.filled<u8>(target, 0u8)
+    }
+    if len > target {
+        fail AvroError.ValidationError {
+            message: "decimal byte length ${len} exceeds fixed size ${target}",
+        }
+    }
+    let sign_byte: u8 = if (be_twos_complement[0u64] & 0x80u8) != 0u8 { 0xFFu8 } else { 0x00u8 }
+    let pad: u64 = target - len
+    let out: Vec<u8> = Vec.with_capacity<u8>(target)
+    for _ in 0u64..pad {
+        out.push(sign_byte)
+    }
+    out.push_bytes(be_twos_complement)
+    out
+}
+
+/// Returns `true` if `s` is a valid RFC 4122 hyphenated 36-character UUID string.
+pub fn is_valid_uuid_str(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 36u64 {
+        return false
+    }
+    if b[8u64] != '-' || b[13u64] != '-' || b[18u64] != '-' || b[23u64] != '-' {
+        return false
+    }
+    for i in 0u64..36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            continue
+        }
+        let ch: u8 = b[i]
+        let is_hex: bool = (ch >= '0' && ch <= '9')
+            || (ch >= 'a' && ch <= 'f')
+            || (ch >= 'A' && ch <= 'F')
+        if !is_hex {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers & accessors
+// ---------------------------------------------------------------------------
+
+/// Returns the Avro type name of this runtime `Value`.
+pub fn Value.kind_name(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Boolean(_) => "boolean",
+        .Int(_) => "int",
+        .Long(_) => "long",
+        .Float(_) => "float",
+        .Double(_) => "double",
+        .Bytes(_) => "bytes",
+        .String(_) => "string",
+        .Fixed(_) => "fixed",
+        .Enum(_, _) => "enum",
+        .Union(_, _) => "union",
+        .Array(_) => "array",
+        .Map(_) => "map",
+        .Record(_) => "record",
+    }
+}
+
+/// Constructs a `Value.Union(index, Value.Null)`.
+@inline
+pub fn Value.null_union(index: u32) -> Value {
+    .Union(index, .Null)
+}
+
+/// Constructs a `Value.Union(index, inner)`.
+@inline
+pub fn Value.union_of(index: u32, move inner: Value) -> Value {
+    .Union(index, move inner)
+}
+
+/// Constructs a `Value.Record` from a vector of `(field_name, field_value)` pairs.
+@inline
+pub fn Value.record(move fields: Vec<(str, Value)>) -> Value {
+    .Record(move fields)
+}
+
+/// Returns the inner `bool` if `v` is `Value.Boolean`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Boolean(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Returns the inner `i32` if `v` is `Value.Int`.
+pub fn Value.as_i32(v: Value) -> Option<i32> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Returns the inner `i64` if `v` is `Value.Long`.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Long(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Returns the inner `f32` if `v` is `Value.Float`.
+pub fn Value.as_f32(v: Value) -> Option<f32> {
+    match v {
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Returns the inner `f64` if `v` is `Value.Double`.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Double(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Borrows the inner string if `v` is `Value.String`.
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v {
+        .String(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Borrows the inner byte slice if `v` is `Value.Bytes` or `Value.Fixed`.
+pub fn Value.as_bytes(v: Value) -> Option<[u8]> {
+    match v {
+        .Bytes(b) => .Some(b.view_of()),
+        .Fixed(b) => .Some(b.view_of()),
+        _ => .None,
+    }
+}
+
+/// Looks up a field by name inside a `Value.Record` without copying.
+pub fn Value.get_field(v: Value, name: str) -> Option<view Value> {
+    match v {
+        .Record(fields) => {
+            for i in 0u64..fields.len() {
+                if fields[i].0 == name {
+                    return .Some(fields[i].1)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Looks up an entry by key inside a `Value.Map` without copying.
+pub fn Value.get_map_entry(v: Value, key: str) -> Option<view Value> {
+    match v {
+        .Map(entries) => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return .Some(entries[i].1)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Bitwise equality for `Value` (treats `NaN` bit patterns equal when identical and distinguishes
+/// `-0.0` from `+0.0`). Useful for exact binary roundtrip verification.
+pub fn value_bit_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Boolean(x), .Boolean(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Long(x), .Long(y)) => x == y,
+        (.Float(x), .Float(y)) => x.to_bits() == y.to_bits(),
+        (.Double(x), .Double(y)) => x.to_bits() == y.to_bits(),
+        (.Bytes(x), .Bytes(y)) => x == y,
+        (.String(x), .String(y)) => x == y,
+        (.Fixed(x), .Fixed(y)) => x == y,
+        (.Enum(ix, sx), .Enum(iy, sy)) => ix == iy && sx == sy,
+        (.Union(ix, vx), .Union(iy, vy)) => ix == iy && value_bit_eq(vx, vy),
+        (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0u64..xs.len() {
+                if !value_bit_eq(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Map(xs), .Map(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0u64..xs.len() {
+                if xs[i].0 != ys[i].0 || !value_bit_eq(xs[i].1, ys[i].1) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Record(xs), .Record(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0u64..xs.len() {
+                if xs[i].0 != ys[i].0 || !value_bit_eq(xs[i].1, ys[i].1) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict Schema Validation
+// ---------------------------------------------------------------------------
+
+/// Strictly validates that `value` conforms to `schema` (up to `DEFAULT_MAX_DEPTH`).
+pub fn validate_value(schema: SchemaSet, value: Value) fails { AvroError } {
+    validate_value_at(schema, schema.root, value, 0u64, DEFAULT_MAX_DEPTH)?
+}
+
+/// Strictly validates that `value` conforms to `schema` with a custom recursion depth limit.
+pub fn validate_value_with_depth(schema: SchemaSet, value: Value, max_depth: u64) fails { AvroError } {
+    validate_value_at(schema, schema.root, value, 0u64, max_depth)?
+}
+
+/// Finds the index of a field in `vfields` matching `rf.name` or any alias in `rf.aliases`,
+/// with an O(1) fast path when `hint_idx` already matches.
+priv fn find_record_field_index(
+    vfields: Vec<(str, Value)>,
+    rf: RecordField,
+    hint_idx: u64,
+) -> Option<u64> {
+    if hint_idx < vfields.len() && vfields[hint_idx].0 == rf.name {
+        return .Some(hint_idx)
+    }
+    for i in 0u64..vfields.len() {
+        if vfields[i].0 == rf.name {
+            return .Some(i)
+        }
+    }
+    for ai in 0u64..rf.aliases.len() {
+        let alias: view str = rf.aliases[ai]
+        for i in 0u64..vfields.len() {
+            if vfields[i].0 == alias {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Recursively validates `value` against arena node `node_id` of `schema`.
+priv fn validate_value_at(
+    schema: SchemaSet,
+    node_id: u32,
+    value: Value,
+    depth: u64,
+    max_depth: u64,
+) fails { AvroError } {
+    if depth > max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth }
+    }
+    let node: view SchemaNode = schema.nodes[node_id.to_u64()]
+    match node {
+        .Null => {
+            if !(value is .Null) {
+                fail AvroError.ValidationError {
+                    message: "expected null, found ${value.kind_name()}",
+                }
+            }
+        },
+        .Boolean => {
+            if !(value is .Boolean(_)) {
+                fail AvroError.ValidationError {
+                    message: "expected boolean, found ${value.kind_name()}",
+                }
+            }
+        },
+        .Int { .. } => {
+            if !(value is .Int(_)) {
+                fail AvroError.ValidationError {
+                    message: "expected int, found ${value.kind_name()}",
+                }
+            }
+        },
+        .Long { .. } => {
+            if !(value is .Long(_)) {
+                fail AvroError.ValidationError {
+                    message: "expected long, found ${value.kind_name()}",
+                }
+            }
+        },
+        .Float => {
+            if !(value is .Float(_)) {
+                fail AvroError.ValidationError {
+                    message: "expected float, found ${value.kind_name()}",
+                }
+            }
+        },
+        .Double => {
+            if !(value is .Double(_)) {
+                fail AvroError.ValidationError {
+                    message: "expected double, found ${value.kind_name()}",
+                }
+            }
+        },
+        .Bytes { .. } => {
+            if !(value is .Bytes(_)) {
+                fail AvroError.ValidationError {
+                    message: "expected bytes, found ${value.kind_name()}",
+                }
+            }
+        },
+        .String { .. } => {
+            if !(value is .String(_)) {
+                fail AvroError.ValidationError {
+                    message: "expected string, found ${value.kind_name()}",
+                }
+            }
+        },
+        .Fixed(fs) => {
+            match value {
+                .Fixed(bytes) => {
+                    if bytes.len() != fs.size.to_u64() {
+                        fail AvroError.ValidationError {
+                            message: "fixed '${fs.fullname}' expects ${fs.size} bytes, got ${bytes.len()}",
+                        }
+                    }
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected fixed '${fs.fullname}', found ${value.kind_name()}",
+                },
+            }
+        },
+        .Enum(es) => {
+            match value {
+                .Enum(idx, sym) => {
+                    let i: u64 = idx.to_u64()
+                    if i >= es.symbols.len() {
+                        fail AvroError.ValidationError {
+                            message: "enum '${es.fullname}' index ${idx} out of range (len ${es.symbols.len()})",
+                        }
+                    }
+                    if es.symbols[i] != sym {
+                        fail AvroError.ValidationError {
+                            message: "enum '${es.fullname}' symbol mismatch at index ${idx}: expected '${es.symbols[i]}', got '${sym}'",
+                        }
+                    }
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected enum '${es.fullname}', found ${value.kind_name()}",
+                },
+            }
+        },
+        .Union { variants } => {
+            match value {
+                .Union(idx, inner) => {
+                    let i: u64 = idx.to_u64()
+                    if i >= variants.len() {
+                        fail AvroError.ValidationError {
+                            message: "union index ${idx} out of range (len ${variants.len()})",
+                        }
+                    }
+                    validate_value_at(schema, variants[i], inner, depth + 1u64, max_depth)?
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected union, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Array { items } => {
+            match value {
+                .Array(elems) => {
+                    for i in 0u64..elems.len() {
+                        validate_value_at(schema, items, elems[i], depth + 1u64, max_depth)?
+                    }
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected array, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Map { values } => {
+            match value {
+                .Map(entries) => {
+                    for i in 0u64..entries.len() {
+                        validate_value_at(schema, values, entries[i].1, depth + 1u64, max_depth)?
+                    }
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected map, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Record(rs) => {
+            match value {
+                .Record(vfields) => {
+                    for fi in 0u64..rs.fields.len() {
+                        let rf: view RecordField = rs.fields[fi]
+                        match find_record_field_index(vfields, rf, fi) {
+                            .Some(vi) => {
+                                validate_value_at(schema, rf.schema_id, vfields[vi].1, depth + 1u64, max_depth)?
+                            },
+                            .None => {
+                                fail AvroError.ValidationError {
+                                    message: "record '${rs.fullname}' is missing required field '${rf.name}'",
+                                }
+                            },
+                        }
+                    }
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected record '${rs.fullname}', found ${value.kind_name()}",
+                },
+            }
+        },
+    }
+}

@@ -1,0 +1,754 @@
+/// Apache Avro 1.11 Schema Resolution, Schema Evolution, and Compatibility Checking.
+///
+/// Implements the official Avro 1.11 Schema Resolution rules:
+/// - Numeric promotions (`int -> long | float | double`, `long -> float | double`, `float -> double`)
+/// - Interchangeable `string <-> bytes` (with UTF-8 validation on `bytes -> string`)
+/// - Record field reordering, projection/removal (via zero-allocation `skip_datum`),
+///   addition with `default` values, and matching by reader field `aliases`
+/// - Named type matching by `fullname` and reader type `aliases` (`record`, `enum`, `fixed`)
+/// - Enum symbol remapping with reader `default` fallback for unknown writer symbols
+/// - Union resolution (writer union, reader union with exact-first then promotion matching,
+///   and union-to-union)
+/// - Recursive schema resolution and co-inductive cycle-safe `check_compatibility` / `mutual_read`
+namespace avro
+
+/// Compatibility classification between a writer schema and a reader schema.
+@derive(Copy, Eq, Show)
+pub enum Compatibility {
+    /// Every valid datum written with the writer schema can be read with the reader schema.
+    Full,
+    /// Some datums can be read, while others may fail at runtime (e.g. partial union overlap
+    /// or writer enum symbols absent from a reader enum without a default symbol).
+    Partial,
+}
+
+@inline
+priv fn combine_compat(a: Compatibility, b: Compatibility) -> Compatibility {
+    match (a, b) {
+        (.Full, .Full) => .Full,
+        _ => .Partial,
+    }
+}
+
+/// Returns `true` if a reader named type matches a writer named type by `fullname`
+/// or by any of the reader's fully qualified `aliases`.
+priv fn named_type_matches(w_fullname: str, r_fullname: str, r_aliases: Vec<str>) -> bool {
+    if w_fullname == r_fullname {
+        return true
+    }
+    for i in 0u64..r_aliases.len() {
+        if r_aliases[i] == w_fullname {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if two logical types on compatible underlying types are compatible
+/// (specifically, if both are `Decimal`, `precision` and `scale` must match).
+priv fn check_logical_compat(w_lt: LogicalType, r_lt: LogicalType) fails { AvroError } {
+    match (w_lt, r_lt) {
+        (.Decimal { precision: wp, scale: ws }, .Decimal { precision: rp, scale: rs }) => {
+            if wp != rp || ws != rs {
+                fail AvroError.ResolutionError {
+                    message: "incompatible decimal logical types: writer(${wp},${ws}) vs reader(${rp},${rs})",
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Packs `(w_id, r_id)` into a single `u64` key for cycle-detection tables.
+@inline
+priv fn pair_key(w_id: u32, r_id: u32) -> u64 {
+    (w_id.to_u64() << 32u64) | r_id.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Schema Compatibility Checker (`check_compatibility`, `can_read`, `mutual_read`)
+// ---------------------------------------------------------------------------
+
+/// Checks whether `reader` can read data written with `writer` per Avro 1.11 schema resolution.
+pub fn check_compatibility(writer: SchemaSet, reader: SchemaSet) -> Compatibility fails { AvroError } {
+    let cache: std.SecureMap<u64, Compatibility> = std.SecureMap.with_key<u64, Compatibility>(avro_sip_key())
+    check_compat_nodes(writer, writer.root, reader, reader.root, mut cache, 0u64, DEFAULT_MAX_DEPTH)?
+}
+
+/// Returns `true` if `reader` is at least partially compatible with `writer`.
+pub fn can_read(writer: SchemaSet, reader: SchemaSet) -> bool {
+    let res: Result<Compatibility, AvroError> = try check_compatibility(writer, reader)
+    res.is_ok()
+}
+
+/// Checks mutual compatibility (`writer -> reader` AND `reader -> writer`).
+pub fn mutual_read(schema_a: SchemaSet, schema_b: SchemaSet) -> Compatibility fails { AvroError } {
+    let c1: Compatibility = check_compatibility(schema_a, schema_b)?
+    let c2: Compatibility = check_compatibility(schema_b, schema_a)?
+    combine_compat(c1, c2)
+}
+
+priv fn check_compat_nodes(
+    writer: SchemaSet,
+    w_id: u32,
+    reader: SchemaSet,
+    r_id: u32,
+    mut cache: std.SecureMap<u64, Compatibility>,
+    depth: u64,
+    max_depth: u64,
+) -> Compatibility fails { AvroError } {
+    if depth > max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth }
+    }
+    let key: u64 = pair_key(w_id, r_id)
+    match cache.get_cloned(key) {
+        .Some(c) => return c,
+        .None => {},
+    }
+    // Co-inductive cycle assumption for recursive schemas.
+    cache.insert(key, .Full)
+    let result: Result<Compatibility, AvroError> = try {
+        check_compat_nodes_inner(writer, w_id, reader, r_id, mut cache, depth, max_depth)?
+    }
+    match result {
+        .Ok(c) => {
+            cache.insert(key, c)
+            c
+        },
+        .Err(e) => {
+            let _ = cache.remove(key)
+            fail e
+        },
+    }
+}
+
+priv fn check_compat_nodes_inner(
+    writer: SchemaSet,
+    w_id: u32,
+    reader: SchemaSet,
+    r_id: u32,
+    mut cache: std.SecureMap<u64, Compatibility>,
+    depth: u64,
+    max_depth: u64,
+) -> Compatibility fails { AvroError } {
+    let wn: view SchemaNode = writer.nodes[w_id.to_u64()]
+    let rn: view SchemaNode = reader.nodes[r_id.to_u64()]
+
+    // Rule 1: Writer is a union (handled first even if reader is also a union).
+    match wn {
+        .Union { variants: w_vars } => {
+            let any_ok: bool = false
+            let all_full: bool = true
+            for wi in 0u64..w_vars.len() {
+                let res: Result<Compatibility, AvroError> = try {
+                    check_compat_nodes(writer, w_vars[wi], reader, r_id, mut cache, depth + 1u64, max_depth)?
+                }
+                match res {
+                    .Ok(.Full) => { any_ok = true },
+                    .Ok(.Partial) => {
+                        any_ok = true
+                        all_full = false
+                    },
+                    .Err(_) => { all_full = false },
+                }
+            }
+            if all_full && any_ok {
+                return .Full
+            }
+            if any_ok {
+                return .Partial
+            }
+            fail AvroError.ResolutionError {
+                message: "no branch of writer union is compatible with reader schema",
+            }
+        },
+        _ => {},
+    }
+
+    // Rule 2: Reader is a union, writer is not.
+    match rn {
+        .Union { variants: r_vars } => {
+            let any_partial: bool = false
+            for ri in 0u64..r_vars.len() {
+                let res: Result<Compatibility, AvroError> = try {
+                    check_compat_nodes(writer, w_id, reader, r_vars[ri], mut cache, depth + 1u64, max_depth)?
+                }
+                match res {
+                    .Ok(.Full) => return .Full,
+                    .Ok(.Partial) => { any_partial = true },
+                    .Err(_) => {},
+                }
+            }
+            if any_partial {
+                return .Partial
+            }
+            fail AvroError.ResolutionError {
+                message: "writer type '${wn.json_type_name()}' matches no branch of reader union",
+            }
+        },
+        _ => {},
+    }
+
+    // Rule 3: Pairwise non-union matching & promotions.
+    match (wn, rn) {
+        (.Null, .Null) => .Full,
+        (.Boolean, .Boolean) => .Full,
+        (.Int { .. }, .Int { .. } | .Long { .. } | .Float | .Double) => .Full,
+        (.Long { .. }, .Long { .. } | .Float | .Double) => .Full,
+        (.Float, .Float | .Double) => .Full,
+        (.Double, .Double) => .Full,
+        (.Bytes { logical_type: wlt }, .Bytes { logical_type: rlt }) => {
+            check_logical_compat(wlt, rlt)?
+            .Full
+        },
+        (.Bytes { .. }, .String { .. }) => .Partial,
+        (.String { .. }, .String { .. } | .Bytes { .. }) => .Full,
+        (.Fixed(wf), .Fixed(rf)) => {
+            if !named_type_matches(wf.fullname, rf.fullname, rf.aliases) {
+                fail AvroError.ResolutionError {
+                    message: "fixed name mismatch: writer '${wf.fullname}' vs reader '${rf.fullname}'",
+                }
+            }
+            if wf.size != rf.size {
+                fail AvroError.ResolutionError {
+                    message: "fixed '${rf.fullname}' size mismatch: writer ${wf.size} vs reader ${rf.size}",
+                }
+            }
+            check_logical_compat(wf.logical_type, rf.logical_type)?
+            .Full
+        },
+        (.Enum(we), .Enum(re)) => {
+            if !named_type_matches(we.fullname, re.fullname, re.aliases) {
+                fail AvroError.ResolutionError {
+                    message: "enum name mismatch: writer '${we.fullname}' vs reader '${re.fullname}'",
+                }
+            }
+            if re.default_symbol is .Some(_) {
+                return .Full
+            }
+            let any_match: bool = false
+            let all_match: bool = true
+            for wi in 0u64..we.symbols.len() {
+                if re.symbols.contains(we.symbols[wi]) {
+                    any_match = true
+                } else {
+                    all_match = false
+                }
+            }
+            if all_match {
+                .Full
+            } else if any_match {
+                .Partial
+            } else {
+                fail AvroError.ResolutionError {
+                    message: "enum '${re.fullname}' has no symbols matching writer '${we.fullname}' and no default",
+                }
+            }
+        },
+        (.Array { items: wi }, .Array { items: ri }) => {
+            check_compat_nodes(writer, wi, reader, ri, mut cache, depth + 1u64, max_depth)?
+        },
+        (.Map { values: wv }, .Map { values: rv }) => {
+            check_compat_nodes(writer, wv, reader, rv, mut cache, depth + 1u64, max_depth)?
+        },
+        (.Record(wr), .Record(rr)) => {
+            if !named_type_matches(wr.fullname, rr.fullname, rr.aliases) {
+                fail AvroError.ResolutionError {
+                    message: "record name mismatch: writer '${wr.fullname}' vs reader '${rr.fullname}'",
+                }
+            }
+            let compat: Compatibility = .Full
+            for rfi in 0u64..rr.fields.len() {
+                let rf: view RecordField = rr.fields[rfi]
+                match find_writer_field_for_reader(wr, rf) {
+                    .Some(wfi) => {
+                        let fc: Compatibility = check_compat_nodes(
+                            writer,
+                            wr.fields[wfi].schema_id,
+                            reader,
+                            rf.schema_id,
+                            mut cache,
+                            depth + 1u64,
+                            max_depth,
+                        )?
+                        compat = combine_compat(compat, fc)
+                    },
+                    .None => {
+                        if rf.default_json is .None {
+                            fail AvroError.ResolutionError {
+                                message: "reader record '${rr.fullname}' field '${rf.name}' missing in writer '${wr.fullname}' with no default",
+                            }
+                        }
+                    },
+                }
+            }
+            compat
+        },
+        _ => fail AvroError.ResolutionError {
+            message: "incompatible schemas: writer '${wn.json_type_name()}' vs reader '${rn.json_type_name()}'",
+        },
+    }
+}
+
+/// Finds the index of the writer record field matching reader field `rf` (checking `rf.name`
+/// first, then `rf.aliases` in declaration order; never matching writer aliases).
+priv fn find_writer_field_for_reader(wr: RecordSchema, rf: RecordField) -> Option<u64> {
+    for wi in 0u64..wr.fields.len() {
+        if wr.fields[wi].name == rf.name {
+            return .Some(wi)
+        }
+    }
+    for ai in 0u64..rf.aliases.len() {
+        let alias: view str = rf.aliases[ai]
+        for wi in 0u64..wr.fields.len() {
+            if wr.fields[wi].name == alias {
+                return .Some(wi)
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Union Branch Selection (Exact-First, Then Promotion — Avro 1.11 Best Branch)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if non-union writer node `wn` is an exact (non-promoted) structural/name match
+/// for non-union reader node `rn`.
+priv fn is_exact_branch_match(wn: SchemaNode, rn: SchemaNode) -> bool {
+    match (wn, rn) {
+        (.Null, .Null) => true,
+        (.Boolean, .Boolean) => true,
+        (.Int { .. }, .Int { .. }) => true,
+        (.Long { .. }, .Long { .. }) => true,
+        (.Float, .Float) => true,
+        (.Double, .Double) => true,
+        (.Bytes { .. }, .Bytes { .. }) => true,
+        (.String { .. }, .String { .. }) => true,
+        (.Array { .. }, .Array { .. }) => true,
+        (.Map { .. }, .Map { .. }) => true,
+        (.Fixed(wf), .Fixed(rf)) => {
+            wf.size == rf.size && named_type_matches(wf.fullname, rf.fullname, rf.aliases)
+        },
+        (.Enum(we), .Enum(re)) => {
+            named_type_matches(we.fullname, re.fullname, re.aliases)
+        },
+        (.Record(wr), .Record(rr)) => {
+            named_type_matches(wr.fullname, rr.fullname, rr.aliases)
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` if non-union writer node `wn` can be promoted/resolved into non-union reader node `rn`.
+priv fn is_promotable_branch_match(wn: SchemaNode, rn: SchemaNode) -> bool {
+    match (wn, rn) {
+        (.Int { .. }, .Long { .. } | .Float | .Double) => true,
+        (.Long { .. }, .Float | .Double) => true,
+        (.Float, .Double) => true,
+        (.Bytes { .. }, .String { .. }) => true,
+        (.String { .. }, .Bytes { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Selects the best matching branch index in a reader union for non-union writer node `w_id`.
+/// Pass 1 prefers exact type/fullname matches; Pass 2 selects the first promotable branch.
+priv fn select_reader_union_branch(
+    writer: SchemaSet,
+    w_id: u32,
+    reader: SchemaSet,
+    r_variants: Vec<u32>,
+) -> Option<u64> {
+    let wn: view SchemaNode = writer.nodes[w_id.to_u64()]
+    // Pass 1: exact match (prefers exact fullname match before alias match).
+    for ri in 0u64..r_variants.len() {
+        let rn: view SchemaNode = reader.nodes[r_variants[ri].to_u64()]
+        if is_exact_branch_match(wn, rn) {
+            return .Some(ri)
+        }
+    }
+    // Pass 2: first promotable branch per Avro 1.11 spec.
+    for ri in 0u64..r_variants.len() {
+        let rn: view SchemaNode = reader.nodes[r_variants[ri].to_u64()]
+        if is_promotable_branch_match(wn, rn) {
+            return .Some(ri)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Wire-Level Resolving Decoder (`decode_with_resolution`)
+// ---------------------------------------------------------------------------
+
+/// Decodes a binary Avro datum written with `writer` and resolves it to `reader` per Avro 1.11,
+/// failing if trailing unread bytes remain.
+pub fn decode_with_resolution(
+    writer: SchemaSet,
+    reader: SchemaSet,
+    bytes: [u8],
+) -> Value fails { AvroError } {
+    decode_with_resolution_options(writer, reader, bytes, DecodeOptions.default())?
+}
+
+/// Decodes and resolves a binary Avro datum with custom `DecodeOptions`.
+pub fn decode_with_resolution_options(
+    writer: SchemaSet,
+    reader: SchemaSet,
+    bytes: [u8],
+    opts: DecodeOptions,
+) -> Value fails { AvroError } {
+    let pos: u64 = 0u64
+    let val: Value = decode_prefix_with_resolution(writer, reader, bytes, mut pos, opts)?
+    if pos != bytes.len() {
+        fail AvroError.TrailingBytes { expected: pos, actual: bytes.len() }
+    }
+    val
+}
+
+/// Decodes and resolves one binary Avro datum starting at `pos`, advancing `pos`.
+pub fn decode_prefix_with_resolution(
+    writer: SchemaSet,
+    reader: SchemaSet,
+    bytes: [u8],
+    mut pos: u64,
+    opts: DecodeOptions,
+) -> Value fails { AvroError } {
+    let budget: DecodeBudget = new_decode_budget(opts)
+    resolve_decode_node(writer, writer.root, reader, reader.root, bytes, mut pos, 0u64, mut budget)?
+}
+
+/// Recursively decodes from `bytes` under `writer[w_id]` while resolving directly into `reader[r_id]`.
+priv fn resolve_decode_node(
+    writer: SchemaSet,
+    w_id: u32,
+    reader: SchemaSet,
+    r_id: u32,
+    bytes: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut budget: DecodeBudget,
+) -> Value fails { AvroError } {
+    if depth > budget.max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth: budget.max_depth }
+    }
+    let wn: view SchemaNode = writer.nodes[w_id.to_u64()]
+    let rn: view SchemaNode = reader.nodes[r_id.to_u64()]
+
+    // Rule 1: Writer is a union — read the branch index first and resolve the selected branch.
+    match wn {
+        .Union { variants: w_vars } => {
+            let raw_idx: i64 = read_varint_i64(bytes, mut pos)?
+            if raw_idx < 0i64 || raw_idx.to_u64() >= w_vars.len() {
+                fail AvroError.InvalidIndex {
+                    kind: "union",
+                    index: raw_idx,
+                    max: w_vars.len(),
+                }
+            }
+            let selected_w: u32 = w_vars[raw_idx.to_u64()]
+            return resolve_decode_node(writer, selected_w, reader, r_id, bytes, mut pos, depth + 1u64, mut budget)?
+        },
+        _ => {},
+    }
+
+    // Rule 2: Reader is a union (writer is not) — select best matching reader branch and wrap.
+    match rn {
+        .Union { variants: r_vars } => {
+            match select_reader_union_branch(writer, w_id, reader, r_vars) {
+                .Some(ri) => {
+                    let inner: Value = resolve_decode_node(
+                        writer,
+                        w_id,
+                        reader,
+                        r_vars[ri],
+                        bytes,
+                        mut pos,
+                        depth + 1u64,
+                        mut budget,
+                    )?
+                    return .Union(ri.to_u32(), move inner)
+                },
+                .None => fail AvroError.ResolutionError {
+                    message: "writer type '${wn.json_type_name()}' does not match any branch of reader union",
+                },
+            }
+        },
+        _ => {},
+    }
+
+    // Rule 3: Pairwise non-union decoding & promotions.
+    match (wn, rn) {
+        (.Null, .Null) => .Null,
+        (.Boolean, .Boolean) => {
+            if pos >= bytes.len() {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            let b: u8 = bytes[pos]
+            pos += 1u64
+            if b == 0u8 {
+                .Boolean(false)
+            } else if b == 1u8 {
+                .Boolean(true)
+            } else {
+                fail AvroError.InvalidBoolean { byte: b, at: pos - 1u64 }
+            }
+        },
+        (.Int { .. }, .Int { .. }) => .Int(read_varint_i32(bytes, mut pos)?),
+        (.Int { .. }, .Long { .. }) => .Long(read_varint_i32(bytes, mut pos)?.to_i64()),
+        (.Int { .. }, .Float) => .Float(read_varint_i32(bytes, mut pos)?.to_f32()),
+        (.Int { .. }, .Double) => .Double(read_varint_i32(bytes, mut pos)?.to_f64()),
+        (.Long { .. }, .Long { .. }) => .Long(read_varint_i64(bytes, mut pos)?),
+        (.Long { .. }, .Float) => .Float(read_varint_i64(bytes, mut pos)?.to_f32()),
+        (.Long { .. }, .Double) => .Double(read_varint_i64(bytes, mut pos)?.to_f64()),
+        (.Float, .Float) => {
+            if bytes.len() - pos < 4u64 {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            let bits: u32 = std.bytes.load_u32_le(bytes, pos)
+            pos += 4u64
+            .Float(std.f32.from_bits(bits))
+        },
+        (.Float, .Double) => {
+            if bytes.len() - pos < 4u64 {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            let bits: u32 = std.bytes.load_u32_le(bytes, pos)
+            pos += 4u64
+            .Double(std.f32.from_bits(bits).to_f64())
+        },
+        (.Double, .Double) => {
+            if bytes.len() - pos < 8u64 {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            let bits: u64 = std.bytes.load_u64_le(bytes, pos)
+            pos += 8u64
+            .Double(std.f64.from_bits(bits))
+        },
+        (.Bytes { logical_type: wlt }, .Bytes { logical_type: rlt }) => {
+            check_logical_compat(wlt, rlt)?
+            .Bytes(read_avro_bytes(bytes, mut pos, mut budget)?)
+        },
+        (.Bytes { .. }, .String { .. }) => .String(read_avro_string(bytes, mut pos, mut budget)?),
+        (.String { .. }, .String { .. }) => .String(read_avro_string(bytes, mut pos, mut budget)?),
+        (.String { .. }, .Bytes { .. }) => .Bytes(read_avro_bytes(bytes, mut pos, mut budget)?),
+        (.Fixed(wf), .Fixed(rf)) => {
+            if !named_type_matches(wf.fullname, rf.fullname, rf.aliases) {
+                fail AvroError.ResolutionError {
+                    message: "fixed name mismatch: writer '${wf.fullname}' vs reader '${rf.fullname}'",
+                }
+            }
+            if wf.size != rf.size {
+                fail AvroError.ResolutionError {
+                    message: "fixed '${rf.fullname}' size mismatch: writer ${wf.size} vs reader ${rf.size}",
+                }
+            }
+            check_logical_compat(wf.logical_type, rf.logical_type)?
+            let sz: u64 = wf.size.to_u64()
+            if sz > bytes.len() - pos {
+                fail AvroError.UnexpectedEof { at: bytes.len() }
+            }
+            debit_budget(mut budget, sz)?
+            let end: u64 = pos + sz
+            let out: Vec<u8> = bytes[pos..end].to_vec()
+            pos = end
+            .Fixed(move out)
+        },
+        (.Enum(we), .Enum(re)) => {
+            if !named_type_matches(we.fullname, re.fullname, re.aliases) {
+                fail AvroError.ResolutionError {
+                    message: "enum name mismatch: writer '${we.fullname}' vs reader '${re.fullname}'",
+                }
+            }
+            let raw_idx: i32 = read_varint_i32(bytes, mut pos)?
+            if raw_idx < 0i32 || raw_idx.to_u64() >= we.symbols.len() {
+                fail AvroError.InvalidIndex {
+                    kind: "enum",
+                    index: raw_idx.to_i64(),
+                    max: we.symbols.len(),
+                }
+            }
+            let w_sym: view str = we.symbols[raw_idx.to_u64()]
+            for ri in 0u64..re.symbols.len() {
+                if re.symbols[ri] == w_sym {
+                    return .Enum(ri.to_u32(), w_sym.to_owned())
+                }
+            }
+            match re.default_symbol {
+                .Some(def_sym) => {
+                    for ri in 0u64..re.symbols.len() {
+                        if re.symbols[ri] == def_sym {
+                            return .Enum(ri.to_u32(), def_sym.clone())
+                        }
+                    }
+                    fail AvroError.ResolutionError {
+                        message: "enum '${re.fullname}' default symbol '${def_sym}' not found",
+                    }
+                },
+                .None => fail AvroError.ResolutionError {
+                    message: "writer enum symbol '${w_sym}' not present in reader enum '${re.fullname}' and no default set",
+                },
+            }
+        },
+        (.Array { items: w_items }, .Array { items: r_items }) => {
+            let out: Vec<Value> = Vec.new<Value>()
+            while true {
+                let hdr: (u64, Option<u64>) = read_block_header(bytes, mut pos)?
+                let count: u64 = hdr.0
+                if count == 0u64 {
+                    break
+                }
+                debit_items(mut budget, count)?
+                let block_start: u64 = pos
+                for _ in 0u64..count {
+                    let elem: Value = resolve_decode_node(
+                        writer,
+                        w_items,
+                        reader,
+                        r_items,
+                        bytes,
+                        mut pos,
+                        depth + 1u64,
+                        mut budget,
+                    )?
+                    out.push(move elem)
+                }
+                match hdr.1 {
+                    .Some(expected_bytes) => {
+                        let consumed: u64 = pos - block_start
+                        if consumed != expected_bytes {
+                            fail AvroError.InvalidHeader {
+                                message: "array block declared ${expected_bytes} bytes, consumed ${consumed}",
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            .Array(move out)
+        },
+        (.Map { values: w_vals }, .Map { values: r_vals }) => {
+            let out: Vec<(str, Value)> = Vec.new<(str, Value)>()
+            while true {
+                let hdr: (u64, Option<u64>) = read_block_header(bytes, mut pos)?
+                let count: u64 = hdr.0
+                if count == 0u64 {
+                    break
+                }
+                debit_items(mut budget, count)?
+                let block_start: u64 = pos
+                for _ in 0u64..count {
+                    let k: str = read_avro_string(bytes, mut pos, mut budget)?
+                    let v: Value = resolve_decode_node(
+                        writer,
+                        w_vals,
+                        reader,
+                        r_vals,
+                        bytes,
+                        mut pos,
+                        depth + 1u64,
+                        mut budget,
+                    )?
+                    out.push((k, move v))
+                }
+                match hdr.1 {
+                    .Some(expected_bytes) => {
+                        let consumed: u64 = pos - block_start
+                        if consumed != expected_bytes {
+                            fail AvroError.InvalidHeader {
+                                message: "map block declared ${expected_bytes} bytes, consumed ${consumed}",
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            .Map(move out)
+        },
+        (.Record(wr), .Record(rr)) => {
+            if !named_type_matches(wr.fullname, rr.fullname, rr.aliases) {
+                fail AvroError.ResolutionError {
+                    message: "record name mismatch: writer '${wr.fullname}' vs reader '${rr.fullname}'",
+                }
+            }
+            // Map each writer field index to its matching reader field index (if any).
+            // Matching prioritizes exact field names before reader field aliases.
+            let w_count: u64 = wr.fields.len()
+            let r_count: u64 = rr.fields.len()
+            let w_to_r: Vec<Option<u64>> = Vec.filled<Option<u64>>(w_count, .None)
+            for rfi in 0u64..r_count {
+                let rf: view RecordField = rr.fields[rfi]
+                match find_writer_field_for_reader(wr, rf) {
+                    .Some(wfi) => {
+                        // Guard against claiming an already claimed writer field.
+                        if w_to_r[wfi] is .None {
+                            w_to_r[wfi] = .Some(rfi)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+
+            // Decode writer fields in wire order; drop unused writer fields via zero-alloc skip_datum.
+            let resolved_slots: Vec<Option<Value>> = Vec.with_capacity<Option<Value>>(r_count)
+            for _ in 0u64..r_count {
+                resolved_slots.push(.None)
+            }
+            for wfi in 0u64..w_count {
+                let wf: view RecordField = wr.fields[wfi]
+                match w_to_r[wfi] {
+                    .Some(rfi) => {
+                        let rf: view RecordField = rr.fields[rfi]
+                        let val: Value = resolve_decode_node(
+                            writer,
+                            wf.schema_id,
+                            reader,
+                            rf.schema_id,
+                            bytes,
+                            mut pos,
+                            depth + 1u64,
+                            mut budget,
+                        )?
+                        resolved_slots[rfi] = .Some(move val)
+                    },
+                    .None => {
+                        skip_datum(writer, wf.schema_id, bytes, mut pos, depth + 1u64, budget.max_depth)?
+                    },
+                }
+            }
+
+            // Assemble output record strictly in reader field order, materializing defaults for new fields.
+            let out_fields: Vec<(str, Value)> = Vec.with_capacity<(str, Value)>(r_count)
+            for rfi in 0u64..r_count {
+                let rf: view RecordField = rr.fields[rfi]
+                let slot: Option<Value> = resolved_slots.replace(rfi, .None) ?? .None
+                match slot {
+                    .Some(val) => out_fields.push((rf.name.clone(), move val)),
+                    .None => {
+                        match rf.default_json {
+                            .Some(djv) => {
+                                let def_val: Value = json_value_to_avro_nodes(
+                                    reader.nodes,
+                                    rf.schema_id,
+                                    djv,
+                                    true,
+                                    depth + 1u64,
+                                    budget.max_depth,
+                                )?
+                                out_fields.push((rf.name.clone(), move def_val))
+                            },
+                            .None => fail AvroError.ResolutionError {
+                                message: "reader record '${rr.fullname}' field '${rf.name}' missing in writer '${wr.fullname}' with no default",
+                            },
+                        }
+                    },
+                }
+            }
+            .Record(move out_fields)
+        },
+        _ => fail AvroError.ResolutionError {
+            message: "cannot resolve writer '${wn.json_type_name()}' as reader '${rn.json_type_name()}'",
+        },
+    }
+}

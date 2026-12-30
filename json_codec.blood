@@ -1,0 +1,632 @@
+/// Apache Avro 1.11 JSON datum encoding (`to_json`), decoding (`from_json`), and
+/// schema default-value materialization.
+///
+/// Follows the official Avro 1.11 JSON Encoding rules:
+/// - `union` values serialize `null` directly as `null`, and every other branch as
+///   `{"<branch_type_or_fullname>": <value>}`.
+/// - `bytes` and `fixed` encode raw bytes `0..=255` as Unicode code points `U+0000..=U+00FF`
+///   inside a JSON string (using `\u00xx` escapes for control/non-ASCII bytes).
+namespace avro
+
+// ---------------------------------------------------------------------------
+// Avro JSON Datum Serializer (`to_json`)
+// ---------------------------------------------------------------------------
+
+/// Encodes `value` as an Apache Avro 1.11 JSON datum string guided by `schema`.
+pub fn to_json(schema: SchemaSet, value: Value) -> str fails { AvroError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_json_datum(schema, schema.root, value, mut out, 0u64, DEFAULT_MAX_DEPTH)?
+    out.into_str() ?? ""
+}
+
+/// Encodes `bytes` as a JSON string where each byte `b` (`0..=255`) maps to Unicode code point
+/// `U+00{b:02x}` (pure ASCII JSON output using `\u00xx` for non-printable/high bytes).
+priv fn write_iso8859_1_json_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('"')
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b >= 0x20u8 && b <= 0x7Eu8 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\u00")
+            let v: u64 = b.to_u64()
+            out.push_byte(std.enc.hex_digit_lower(v >> 4u64))
+            out.push_byte(std.enc.hex_digit_lower(v & 15u64))
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Formats a `f32` for Avro JSON datum output (shortest round-trip decimal for finite values,
+/// `"NaN"` / `"Infinity"` / `"-Infinity"` for non-finite values).
+priv fn write_json_f32(mut out: std.bytes.Bytes, x: f32) {
+    if x.is_nan() {
+        out.push_str("\"NaN\"")
+    } else if x.is_infinite() {
+        if (x.to_bits() >> 31u32) != 0u32 {
+            out.push_str("\"-Infinity\"")
+        } else {
+            out.push_str("\"Infinity\"")
+        }
+    } else {
+        let s: str = ""
+        std.text.push_f32_shortest(mut s, x)
+        out.push_str(s)
+    }
+}
+
+/// Formats a `f64` for Avro JSON datum output (shortest round-trip decimal for finite values,
+/// `"NaN"` / `"Infinity"` / `"-Infinity"` for non-finite values).
+priv fn write_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() {
+        out.push_str("\"NaN\"")
+    } else if x.is_infinite() {
+        if (x.to_bits() >> 63u64) != 0u64 {
+            out.push_str("\"-Infinity\"")
+        } else {
+            out.push_str("\"Infinity\"")
+        }
+    } else {
+        let s: str = ""
+        std.text.push_f64_shortest(mut s, x)
+        out.push_str(s)
+    }
+}
+
+/// Recursively encodes `value` against arena node `node_id` into `out`.
+priv fn write_json_datum(
+    schema: SchemaSet,
+    node_id: u32,
+    value: Value,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+    max_depth: u64,
+) fails { AvroError } {
+    if depth > max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth }
+    }
+    let node: view SchemaNode = schema.nodes[node_id.to_u64()]
+    match node {
+        .Null => {
+            if !(value is .Null) {
+                fail AvroError.ValidationError {
+                    message: "expected null for JSON encoding, found ${value.kind_name()}",
+                }
+            }
+            out.push_str("null")
+        },
+        .Boolean => {
+            match value {
+                .Boolean(b) => out.push_str(if b { "true" } else { "false" }),
+                _ => fail AvroError.ValidationError {
+                    message: "expected boolean for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Int { .. } => {
+            match value {
+                .Int(n) => out.push_i64(n.to_i64()),
+                _ => fail AvroError.ValidationError {
+                    message: "expected int for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Long { .. } => {
+            match value {
+                .Long(n) => out.push_i64(n),
+                _ => fail AvroError.ValidationError {
+                    message: "expected long for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Float => {
+            match value {
+                .Float(x) => write_json_f32(mut out, x),
+                _ => fail AvroError.ValidationError {
+                    message: "expected float for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Double => {
+            match value {
+                .Double(x) => write_json_f64(mut out, x),
+                _ => fail AvroError.ValidationError {
+                    message: "expected double for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Bytes { .. } => {
+            match value {
+                .Bytes(b) => write_iso8859_1_json_bytes(mut out, b.view_of()),
+                _ => fail AvroError.ValidationError {
+                    message: "expected bytes for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .String { .. } => {
+            match value {
+                .String(s) => std.json.push_str(mut out, s),
+                _ => fail AvroError.ValidationError {
+                    message: "expected string for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Fixed(fs) => {
+            match value {
+                .Fixed(b) => {
+                    if b.len() != fs.size.to_u64() {
+                        fail AvroError.ValidationError {
+                            message: "fixed '${fs.fullname}' expects ${fs.size} bytes, got ${b.len()}",
+                        }
+                    }
+                    write_iso8859_1_json_bytes(mut out, b.view_of())
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected fixed '${fs.fullname}' for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Enum(es) => {
+            match value {
+                .Enum(idx, sym) => {
+                    let i: u64 = idx.to_u64()
+                    if i >= es.symbols.len() || es.symbols[i] != sym {
+                        fail AvroError.ValidationError {
+                            message: "invalid enum '${es.fullname}' value (${idx}, '${sym}')",
+                        }
+                    }
+                    std.json.push_str(mut out, sym)
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected enum '${es.fullname}' for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Union { variants } => {
+            match value {
+                .Union(idx, inner) => {
+                    let i: u64 = idx.to_u64()
+                    if i >= variants.len() {
+                        fail AvroError.InvalidIndex {
+                            kind: "union",
+                            index: idx.to_i64(),
+                            max: variants.len(),
+                        }
+                    }
+                    let branch_id: u32 = variants[i]
+                    let branch_node: view SchemaNode = schema.nodes[branch_id.to_u64()]
+                    if branch_node is .Null {
+                        if !(inner is .Null) {
+                            fail AvroError.ValidationError {
+                                message: "union null branch requires Value.Null, found ${inner.kind_name()}",
+                            }
+                        }
+                        out.push_str("null")
+                    } else {
+                        out.push_byte('{')
+                        std.json.push_str(mut out, branch_node.json_type_name())
+                        out.push_byte(':')
+                        write_json_datum(schema, branch_id, inner, mut out, depth + 1u64, max_depth)?
+                        out.push_byte('}')
+                    }
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected union for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Array { items } => {
+            match value {
+                .Array(elems) => {
+                    out.push_byte('[')
+                    for i in 0u64..elems.len() {
+                        if i > 0u64 {
+                            out.push_byte(',')
+                        }
+                        write_json_datum(schema, items, elems[i], mut out, depth + 1u64, max_depth)?
+                    }
+                    out.push_byte(']')
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected array for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Map { values } => {
+            match value {
+                .Map(entries) => {
+                    out.push_byte('{')
+                    for i in 0u64..entries.len() {
+                        if i > 0u64 {
+                            out.push_byte(',')
+                        }
+                        std.json.push_str(mut out, entries[i].0)
+                        out.push_byte(':')
+                        write_json_datum(schema, values, entries[i].1, mut out, depth + 1u64, max_depth)?
+                    }
+                    out.push_byte('}')
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected map for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Record(rs) => {
+            match value {
+                .Record(vfields) => {
+                    out.push_byte('{')
+                    for fi in 0u64..rs.fields.len() {
+                        if fi > 0u64 {
+                            out.push_byte(',')
+                        }
+                        let rf: view RecordField = rs.fields[fi]
+                        match find_record_field_index(vfields, rf, fi) {
+                            .Some(vi) => {
+                                std.json.push_str(mut out, rf.name)
+                                out.push_byte(':')
+                                write_json_datum(schema, rf.schema_id, vfields[vi].1, mut out, depth + 1u64, max_depth)?
+                            },
+                            .None => fail AvroError.ValidationError {
+                                message: "record '${rs.fullname}' is missing required field '${rf.name}'",
+                            },
+                        }
+                    }
+                    out.push_byte('}')
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected record '${rs.fullname}' for JSON encoding, found ${value.kind_name()}",
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Avro JSON Datum Decoder (`from_json`) & Default Value Materialization
+// ---------------------------------------------------------------------------
+
+/// Decodes an Apache Avro 1.11 JSON datum string into a `Value` guided by `schema`.
+pub fn from_json(schema: SchemaSet, json_str: str) -> Value fails { AvroError } {
+    from_json_with_depth(schema, json_str, DEFAULT_MAX_DEPTH)?
+}
+
+/// Decodes an Apache Avro 1.11 JSON datum string with a custom nesting depth cap.
+pub fn from_json_with_depth(schema: SchemaSet, json_str: str, max_depth: u64) -> Value fails { AvroError } {
+    let jv: std.json.Value = try {
+        std.json.decode_value_bytes(json_str, max_depth)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail AvroError.JsonSyntax { at, expected },
+    }
+    json_value_to_avro_nodes(schema.nodes, schema.root, jv, false, 0u64, max_depth)?
+}
+
+/// Decodes an ISO-8859-1 JSON string into raw bytes (every Unicode scalar value must be `<= 0xFF`).
+priv fn decode_iso8859_1_bytes(s: str) -> Vec<u8> fails { AvroError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for cp: u32 in s.chars() {
+        if cp > 0xFFu32 {
+            fail AvroError.InvalidJsonDatum {
+                message: "bytes/fixed JSON string contains code point U+${cp} above U+00FF",
+            }
+        }
+        out.push(cp.to_u8())
+    }
+    out
+}
+
+/// Parses an Avro JSON float (`f32`) from a JSON number or special float string (`"NaN"`, `"Infinity"`, `"-Infinity"`, `"INF"`, `"-INF"`).
+priv fn parse_json_f32(jv: std.json.Value) -> f32 fails { AvroError } {
+    match jv {
+        .Number { value } => {
+            let f: f32 = try {
+                std.num.parse_f32(value.text)?
+            } catch {
+                _ => fail AvroError.InvalidJsonDatum {
+                    message: "invalid float literal '${value.text}'",
+                },
+            }
+            f
+        },
+        .Str { value } => {
+            if value == "NaN" { return std.f32.NAN }
+            if value == "Infinity" || value == "INF" || value == "+Infinity" { return std.f32.INFINITY }
+            if value == "-Infinity" || value == "-INF" { return std.f32.NEG_INFINITY }
+            fail AvroError.InvalidJsonDatum {
+                message: "invalid float string '${value}'",
+            }
+        },
+        _ => fail AvroError.InvalidJsonDatum {
+            message: "expected JSON number for float",
+        },
+    }
+}
+
+/// Parses an Avro JSON double (`f64`) from a JSON number or special float string.
+priv fn parse_json_f64(jv: std.json.Value) -> f64 fails { AvroError } {
+    match jv {
+        .Number { value } => {
+            let f: f64 = try {
+                std.num.parse_f64(value.text)?
+            } catch {
+                _ => fail AvroError.InvalidJsonDatum {
+                    message: "invalid double literal '${value.text}'",
+                },
+            }
+            f
+        },
+        .Str { value } => {
+            if value == "NaN" { return std.f64.NAN }
+            if value == "Infinity" || value == "INF" || value == "+Infinity" { return std.f64.INFINITY }
+            if value == "-Infinity" || value == "-INF" { return std.f64.NEG_INFINITY }
+            fail AvroError.InvalidJsonDatum {
+                message: "invalid double string '${value}'",
+            }
+        },
+        _ => fail AvroError.InvalidJsonDatum {
+            message: "expected JSON number for double",
+        },
+    }
+}
+
+/// Converts a parsed `std.json.Value` into an Avro `Value` against arena `nodes[node_id]`.
+///
+/// When `is_default` is `false`, unions follow Avro JSON datum encoding (`null` or `{"type": val}`).
+/// When `is_default` is `true`, unions follow Avro schema default rules (unwrapped value matching
+/// the first branch of the union per Avro 1.11, with fallback to later branches for SDK parity).
+priv fn json_value_to_avro_nodes(
+    nodes: Vec<SchemaNode>,
+    node_id: u32,
+    jv: std.json.Value,
+    is_default: bool,
+    depth: u64,
+    max_depth: u64,
+) -> Value fails { AvroError } {
+    if depth > max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth }
+    }
+    let node: view SchemaNode = nodes[node_id.to_u64()]
+    match node {
+        .Null => {
+            if jv is .Null {
+                .Null
+            } else {
+                fail AvroError.InvalidJsonDatum { message: "expected JSON null" }
+            }
+        },
+        .Boolean => {
+            match jv {
+                .Bool { value } => .Boolean(value),
+                _ => fail AvroError.InvalidJsonDatum { message: "expected JSON boolean" },
+            }
+        },
+        .Int { .. } => {
+            match jv {
+                .Number { value } => {
+                    let parsed: i32 = try {
+                        std.num.parse_i32(value.text)?
+                    } catch {
+                        _ => fail AvroError.InvalidJsonDatum {
+                            message: "invalid int literal '${value.text}'",
+                        },
+                    }
+                    .Int(parsed)
+                },
+                _ => fail AvroError.InvalidJsonDatum { message: "expected JSON integer for int" },
+            }
+        },
+        .Long { .. } => {
+            match jv {
+                .Number { value } => {
+                    let parsed: i64 = try {
+                        std.num.parse_i64(value.text)?
+                    } catch {
+                        _ => fail AvroError.InvalidJsonDatum {
+                            message: "invalid long literal '${value.text}'",
+                        },
+                    }
+                    .Long(parsed)
+                },
+                _ => fail AvroError.InvalidJsonDatum { message: "expected JSON integer for long" },
+            }
+        },
+        .Float => .Float(parse_json_f32(jv)?),
+        .Double => .Double(parse_json_f64(jv)?),
+        .Bytes { .. } => {
+            match jv {
+                .Str { value } => .Bytes(decode_iso8859_1_bytes(value)?),
+                _ => fail AvroError.InvalidJsonDatum { message: "expected JSON string for bytes" },
+            }
+        },
+        .String { .. } => {
+            match jv {
+                .Str { value } => .String(value.clone()),
+                _ => fail AvroError.InvalidJsonDatum { message: "expected JSON string for string" },
+            }
+        },
+        .Fixed(fs) => {
+            match jv {
+                .Str { value } => {
+                    let raw: Vec<u8> = decode_iso8859_1_bytes(value)?
+                    if raw.len() != fs.size.to_u64() {
+                        fail AvroError.InvalidJsonDatum {
+                            message: "fixed '${fs.fullname}' expects ${fs.size} bytes, got ${raw.len()}",
+                        }
+                    }
+                    .Fixed(move raw)
+                },
+                _ => fail AvroError.InvalidJsonDatum {
+                    message: "expected JSON string for fixed '${fs.fullname}'",
+                },
+            }
+        },
+        .Enum(es) => {
+            match jv {
+                .Str { value } => {
+                    for i in 0u64..es.symbols.len() {
+                        if es.symbols[i] == value {
+                            return .Enum(i.to_u32(), value.clone())
+                        }
+                    }
+                    fail AvroError.InvalidJsonDatum {
+                        message: "symbol '${value}' not found in enum '${es.fullname}'",
+                    }
+                },
+                _ => fail AvroError.InvalidJsonDatum {
+                    message: "expected JSON string symbol for enum '${es.fullname}'",
+                },
+            }
+        },
+        .Union { variants } => {
+            if is_default {
+                // Avro 1.11 default values for unions are unwrapped and correspond to the first
+                // branch (checking branch 0 first, then remaining branches for compatibility).
+                for vi in 0u64..variants.len() {
+                    let attempt: Result<Value, AvroError> = try {
+                        json_value_to_avro_nodes(nodes, variants[vi], jv, true, depth + 1u64, max_depth)?
+                    }
+                    match attempt {
+                        .Ok(val) => return .Union(vi.to_u32(), move val),
+                        .Err(_) => {},
+                    }
+                }
+                fail AvroError.InvalidJsonDatum {
+                    message: "default value does not match any union branch",
+                }
+            }
+            // Avro 1.11 JSON datum encoding for unions: `null` directly, or `{"<type>": <val>}`.
+            match jv {
+                .Null => {
+                    for vi in 0u64..variants.len() {
+                        if nodes[variants[vi].to_u64()] is .Null {
+                            return .Union(vi.to_u32(), .Null)
+                        }
+                    }
+                    fail AvroError.InvalidJsonDatum {
+                        message: "JSON null provided for union without a 'null' branch",
+                    }
+                },
+                .Object { keys, values } => {
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    if n != 1u64 {
+                        fail AvroError.InvalidJsonDatum {
+                            message: "union JSON wrapper object must have exactly 1 key, got ${n}",
+                        }
+                    }
+                    let tag: view str = keys.get(0u64)
+                    let inner_jv: view std.json.Value = values.get(0u64)
+                    for vi in 0u64..variants.len() {
+                        let bnode: view SchemaNode = nodes[variants[vi].to_u64()]
+                        if bnode.json_type_name() == tag {
+                            let val: Value = json_value_to_avro_nodes(
+                                nodes,
+                                variants[vi],
+                                inner_jv.clone(),
+                                false,
+                                depth + 1u64,
+                                max_depth,
+                            )?
+                            return .Union(vi.to_u32(), move val)
+                        }
+                    }
+                    fail AvroError.InvalidJsonDatum {
+                        message: "union wrapper type '${tag}' does not match any union branch",
+                    }
+                },
+                _ => fail AvroError.InvalidJsonDatum {
+                    message: "union JSON datum must be null or a single-key wrapper object",
+                },
+            }
+        },
+        .Array { items } => {
+            match jv {
+                .List { items: jitems } => {
+                    let out: Vec<Value> = Vec.with_capacity<Value>(jitems.len())
+                    for i in 0u64..jitems.len() {
+                        let elem: Value = json_value_to_avro_nodes(
+                            nodes,
+                            items,
+                            jitems.get(i).clone(),
+                            is_default,
+                            depth + 1u64,
+                            max_depth,
+                        )?
+                        out.push(move elem)
+                    }
+                    .Array(move out)
+                },
+                _ => fail AvroError.InvalidJsonDatum { message: "expected JSON array" },
+            }
+        },
+        .Map { values } => {
+            match jv {
+                .Object { keys, values: jvals } => {
+                    let n: u64 = std.num.min<u64>(keys.len(), jvals.len())
+                    let out: Vec<(str, Value)> = Vec.with_capacity<(str, Value)>(n)
+                    for i in 0u64..n {
+                        let k: str = keys.get(i).clone()
+                        let v: Value = json_value_to_avro_nodes(
+                            nodes,
+                            values,
+                            jvals.get(i).clone(),
+                            is_default,
+                            depth + 1u64,
+                            max_depth,
+                        )?
+                        out.push((k, move v))
+                    }
+                    .Map(move out)
+                },
+                _ => fail AvroError.InvalidJsonDatum { message: "expected JSON object for map" },
+            }
+        },
+        .Record(rs) => {
+            match jv {
+                .Object { keys, values: jvals } => {
+                    let out: Vec<(str, Value)> = Vec.with_capacity<(str, Value)>(rs.fields.len())
+                    for fi in 0u64..rs.fields.len() {
+                        let rf: view RecordField = rs.fields[fi]
+                        match obj_find(keys, jvals, rf.name) {
+                            .Some(fv) => {
+                                let val: Value = json_value_to_avro_nodes(
+                                    nodes,
+                                    rf.schema_id,
+                                    fv.clone(),
+                                    is_default,
+                                    depth + 1u64,
+                                    max_depth,
+                                )?
+                                out.push((rf.name.clone(), move val))
+                            },
+                            .None => {
+                                match rf.default_json {
+                                    .Some(djv) => {
+                                        let val: Value = json_value_to_avro_nodes(
+                                            nodes,
+                                            rf.schema_id,
+                                            djv,
+                                            true,
+                                            depth + 1u64,
+                                            max_depth,
+                                        )?
+                                        out.push((rf.name.clone(), move val))
+                                    },
+                                    .None => fail AvroError.InvalidJsonDatum {
+                                        message: "record '${rs.fullname}' JSON object is missing required field '${rf.name}'",
+                                    },
+                                }
+                            },
+                        }
+                    }
+                    .Record(move out)
+                },
+                _ => fail AvroError.InvalidJsonDatum {
+                    message: "expected JSON object for record '${rs.fullname}'",
+                },
+            }
+        },
+    }
+}

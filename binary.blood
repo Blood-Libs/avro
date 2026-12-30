@@ -1,0 +1,786 @@
+/// Apache Avro 1.11 binary datum encoder, bounded decoder, ZigZag+LEB128 varint codecs,
+/// and zero-allocation wire skipper.
+namespace avro
+
+/// Estimated per-item overhead debited against `DecodeOptions.max_allocation_bytes` for
+/// collection elements (prevents OOM from crafted zero-width arrays/maps).
+priv const ITEM_ALLOC_OVERHEAD: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// ZigZag + LEB128 Varint Primitives (Avro 1.11 Spec)
+// ---------------------------------------------------------------------------
+
+/// ZigZag-encodes a signed 32-bit `i32` into an unsigned `u32` (max 5 varint bytes).
+@inline @overflow(wrap)
+pub fn zigzag_encode_i32(n: i32) -> u32 {
+    let u: u32 = n.to_u32()
+    let sign: u32 = (n >> 31i32).to_u32()
+    (u << 1u32) ^ sign
+}
+
+/// Decodes a ZigZag-encoded `u32` back into a signed `i32`.
+@inline @overflow(wrap)
+pub fn zigzag_decode_i32(z: u32) -> i32 {
+    let half: u32 = z >> 1u32
+    let mask: u32 = 0u32.wrapping_sub(z & 1u32)
+    (half ^ mask).to_i32()
+}
+
+/// ZigZag-encodes a signed 64-bit `i64` into an unsigned `u64` (max 10 varint bytes).
+@inline @overflow(wrap)
+pub fn zigzag_encode_i64(n: i64) -> u64 {
+    let u: u64 = n.to_u64()
+    let sign: u64 = (n >> 63i64).to_u64()
+    (u << 1u64) ^ sign
+}
+
+/// Decodes a ZigZag-encoded `u64` back into a signed `i64`.
+@inline @overflow(wrap)
+pub fn zigzag_decode_i64(z: u64) -> i64 {
+    let half: u64 = z >> 1u64
+    let mask: u64 = 0u64.wrapping_sub(z & 1u64)
+    (half ^ mask).to_i64()
+}
+
+/// Appends an unsigned LEB128 varint (`u64`, 1..=10 bytes) into `out`.
+@inline
+pub fn write_varint_u64(mut out: Vec<u8>, value: u64) {
+    if value < 0x80u64 {
+        out.push(value.to_u8())
+        return
+    }
+    let v: u64 = value
+    while v >= 0x80u64 {
+        out.push(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push(v.to_u8())
+}
+
+/// Appends a ZigZag+LEB128 Avro `int` (`i32`, 1..=5 bytes) into `out`.
+@inline
+pub fn write_varint_i32(mut out: Vec<u8>, value: i32) {
+    write_varint_u64(mut out, zigzag_encode_i32(value).to_u64())
+}
+
+/// Appends a ZigZag+LEB128 Avro `long` (`i64`, 1..=10 bytes) into `out`.
+@inline
+pub fn write_varint_i64(mut out: Vec<u8>, value: i64) {
+    write_varint_u64(mut out, zigzag_encode_i64(value))
+}
+
+/// Reads an unsigned LEB128 varint (`u64`, max 10 bytes, rejecting 64-bit overflow) from `bytes`
+/// starting at `pos`, advancing `pos` past the varint.
+pub fn read_varint_u64(bytes: [u8], mut pos: u64) -> u64 fails { AvroError } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail AvroError.UnexpectedEof { at: pos }
+    }
+    let b0: u8 = bytes[pos]
+    pos += 1u64
+    if (b0 & 0x80u8) == 0u8 {
+        return b0.to_u64()
+    }
+    let result: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    while true {
+        if pos >= n {
+            fail AvroError.UnexpectedEof { at: pos }
+        }
+        let b: u8 = bytes[pos]
+        pos += 1u64
+        if shift == 63u64 {
+            // 10th byte may only contribute bit 63 (0x00 or 0x01) with continuation bit clear.
+            if b > 0x01u8 {
+                fail AvroError.InvalidVarint { at: pos - 1u64 }
+            }
+            return result | (b.to_u64() << 63u64)
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+    }
+    result
+}
+
+/// Reads a ZigZag+LEB128 Avro `long` (`i64`) from `bytes` at `pos`.
+@inline
+pub fn read_varint_i64(bytes: [u8], mut pos: u64) -> i64 fails { AvroError } {
+    zigzag_decode_i64(read_varint_u64(bytes, mut pos)?)
+}
+
+/// Reads a ZigZag+LEB128 Avro `int` (`i32`) from `bytes` at `pos`, rejecting values outside `i32`.
+@inline
+pub fn read_varint_i32(bytes: [u8], mut pos: u64) -> i32 fails { AvroError } {
+    let v: i64 = read_varint_i64(bytes, mut pos)?
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail AvroError.IntegerOverflow {
+            message: "Avro int value ${v} out of 32-bit signed range",
+        }
+    }
+    v.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Per-Datum Decode State (Depth + Cumulative Allocation Budget)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DecodeBudget {
+    priv remaining_bytes: u64,
+    priv max_bytes: u64,
+    priv max_depth: u64,
+}
+
+priv fn new_decode_budget(opts: DecodeOptions) -> DecodeBudget {
+    DecodeBudget {
+        remaining_bytes: opts.max_allocation_bytes,
+        max_bytes: opts.max_allocation_bytes,
+        max_depth: opts.max_depth,
+    }
+}
+
+priv fn debit_budget(mut b: DecodeBudget, bytes: u64) fails { AvroError } {
+    if bytes > b.remaining_bytes {
+        fail AvroError.MaxAllocationExceeded {
+            desired: bytes,
+            max_bytes: b.max_bytes,
+        }
+    }
+    b.remaining_bytes -= bytes
+}
+
+priv fn debit_items(mut b: DecodeBudget, count: u64) fails { AvroError } {
+    if count > b.max_bytes / ITEM_ALLOC_OVERHEAD {
+        fail AvroError.MaxAllocationExceeded {
+            desired: b.max_bytes + 1u64,
+            max_bytes: b.max_bytes,
+        }
+    }
+    debit_budget(mut b, count * ITEM_ALLOC_OVERHEAD)?
+}
+
+// ---------------------------------------------------------------------------
+// Single-Buffer Binary Datum Encoder
+// ---------------------------------------------------------------------------
+
+/// Encodes `value` into a single pre-allocated `Vec<u8>` according to `schema`
+/// (performing strict schema validation during encoding).
+pub fn encode(schema: SchemaSet, value: Value) -> Vec<u8> fails { AvroError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    encode_into(schema, value, mut out)?
+    out
+}
+
+/// Appends the Avro 1.11 binary encoding of `value` under `schema` directly into `out`.
+pub fn encode_into(schema: SchemaSet, value: Value, mut out: Vec<u8>) fails { AvroError } {
+    encode_node_into(schema, schema.root, value, mut out, 0u64, DEFAULT_MAX_DEPTH)?
+}
+
+/// Encodes `value` against arena node `node_id` of `schema`, appending directly to `out`.
+priv fn encode_node_into(
+    schema: SchemaSet,
+    node_id: u32,
+    value: Value,
+    mut out: Vec<u8>,
+    depth: u64,
+    max_depth: u64,
+) fails { AvroError } {
+    if depth > max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth }
+    }
+    let node: view SchemaNode = schema.nodes[node_id.to_u64()]
+    match node {
+        .Null => {
+            if !(value is .Null) {
+                fail AvroError.ValidationError {
+                    message: "expected null, found ${value.kind_name()}",
+                }
+            }
+        },
+        .Boolean => {
+            match value {
+                .Boolean(b) => out.push(if b { 1u8 } else { 0u8 }),
+                _ => fail AvroError.ValidationError {
+                    message: "expected boolean, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Int { .. } => {
+            match value {
+                .Int(n) => write_varint_i32(mut out, n),
+                _ => fail AvroError.ValidationError {
+                    message: "expected int, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Long { .. } => {
+            match value {
+                .Long(n) => write_varint_i64(mut out, n),
+                _ => fail AvroError.ValidationError {
+                    message: "expected long, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Float => {
+            match value {
+                .Float(x) => out.push_u32_le(x.to_bits()),
+                _ => fail AvroError.ValidationError {
+                    message: "expected float, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Double => {
+            match value {
+                .Double(x) => out.push_u64_le(x.to_bits()),
+                _ => fail AvroError.ValidationError {
+                    message: "expected double, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Bytes { .. } => {
+            match value {
+                .Bytes(b) => {
+                    write_varint_i64(mut out, b.len().to_i64())
+                    out.push_bytes(b.view_of())
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected bytes, found ${value.kind_name()}",
+                },
+            }
+        },
+        .String { .. } => {
+            match value {
+                .String(s) => {
+                    let raw: [u8] = s
+                    write_varint_i64(mut out, raw.len().to_i64())
+                    out.push_bytes(raw)
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected string, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Fixed(fs) => {
+            match value {
+                .Fixed(b) => {
+                    if b.len() != fs.size.to_u64() {
+                        fail AvroError.ValidationError {
+                            message: "fixed '${fs.fullname}' expects ${fs.size} bytes, got ${b.len()}",
+                        }
+                    }
+                    out.push_bytes(b.view_of())
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected fixed '${fs.fullname}', found ${value.kind_name()}",
+                },
+            }
+        },
+        .Enum(es) => {
+            match value {
+                .Enum(idx, sym) => {
+                    let i: u64 = idx.to_u64()
+                    if i >= es.symbols.len() || es.symbols[i] != sym {
+                        fail AvroError.ValidationError {
+                            message: "invalid enum '${es.fullname}' value (${idx}, '${sym}')",
+                        }
+                    }
+                    write_varint_i32(mut out, idx.to_i32())
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected enum '${es.fullname}', found ${value.kind_name()}",
+                },
+            }
+        },
+        .Union { variants } => {
+            match value {
+                .Union(idx, inner) => {
+                    let i: u64 = idx.to_u64()
+                    if i >= variants.len() {
+                        fail AvroError.InvalidIndex {
+                            kind: "union",
+                            index: idx.to_i64(),
+                            max: variants.len(),
+                        }
+                    }
+                    write_varint_i64(mut out, idx.to_i64())
+                    encode_node_into(schema, variants[i], inner, mut out, depth + 1u64, max_depth)?
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected union, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Array { items } => {
+            match value {
+                .Array(elems) => {
+                    if elems.len() > 0u64 {
+                        write_varint_i64(mut out, elems.len().to_i64())
+                        for i in 0u64..elems.len() {
+                            encode_node_into(schema, items, elems[i], mut out, depth + 1u64, max_depth)?
+                        }
+                    }
+                    out.push(0u8)
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected array, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Map { values } => {
+            match value {
+                .Map(entries) => {
+                    if entries.len() > 0u64 {
+                        write_varint_i64(mut out, entries.len().to_i64())
+                        for i in 0u64..entries.len() {
+                            let kb: [u8] = entries[i].0
+                            write_varint_i64(mut out, kb.len().to_i64())
+                            out.push_bytes(kb)
+                            encode_node_into(schema, values, entries[i].1, mut out, depth + 1u64, max_depth)?
+                        }
+                    }
+                    out.push(0u8)
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected map, found ${value.kind_name()}",
+                },
+            }
+        },
+        .Record(rs) => {
+            match value {
+                .Record(vfields) => {
+                    for fi in 0u64..rs.fields.len() {
+                        let rf: view RecordField = rs.fields[fi]
+                        match find_record_field_index(vfields, rf, fi) {
+                            .Some(vi) => {
+                                encode_node_into(schema, rf.schema_id, vfields[vi].1, mut out, depth + 1u64, max_depth)?
+                            },
+                            .None => fail AvroError.ValidationError {
+                                message: "record '${rs.fullname}' is missing required field '${rf.name}'",
+                            },
+                        }
+                    }
+                },
+                _ => fail AvroError.ValidationError {
+                    message: "expected record '${rs.fullname}', found ${value.kind_name()}",
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Binary Datum Decoder (with Negative Block Count Support)
+// ---------------------------------------------------------------------------
+
+/// Decodes one complete Avro 1.11 binary datum from `bytes` under `schema` using default
+/// `DecodeOptions`, failing if trailing unread bytes remain.
+pub fn decode(schema: SchemaSet, bytes: [u8]) -> Value fails { AvroError } {
+    decode_with_options(schema, bytes, DecodeOptions.default())?
+}
+
+/// Decodes one complete Avro 1.11 binary datum from `bytes` under `schema` with custom `opts`,
+/// failing if trailing unread bytes remain.
+pub fn decode_with_options(schema: SchemaSet, bytes: [u8], opts: DecodeOptions) -> Value fails { AvroError } {
+    let pos: u64 = 0u64
+    let val: Value = decode_prefix(schema, bytes, mut pos, opts)?
+    if pos != bytes.len() {
+        fail AvroError.TrailingBytes { expected: pos, actual: bytes.len() }
+    }
+    val
+}
+
+/// Decodes one Avro 1.11 binary datum starting at `pos` in `bytes`, advancing `pos` past the datum.
+pub fn decode_prefix(
+    schema: SchemaSet,
+    bytes: [u8],
+    mut pos: u64,
+    opts: DecodeOptions,
+) -> Value fails { AvroError } {
+    let budget: DecodeBudget = new_decode_budget(opts)
+    decode_node(schema, schema.root, bytes, mut pos, 0u64, mut budget)?
+}
+
+/// Reads an Avro non-negative byte length (`long >= 0`) and checks remaining slice bounds + budget.
+priv fn read_checked_len(
+    bytes: [u8],
+    mut pos: u64,
+    mut budget: DecodeBudget,
+) -> u64 fails { AvroError } {
+    let start_pos: u64 = pos
+    let raw_len: i64 = read_varint_i64(bytes, mut pos)?
+    if raw_len < 0i64 {
+        fail AvroError.NegativeLength { len: raw_len, at: start_pos }
+    }
+    let len: u64 = raw_len.to_u64()
+    if len > bytes.len() - pos {
+        fail AvroError.UnexpectedEof { at: bytes.len() }
+    }
+    debit_budget(mut budget, len)?
+    len
+}
+
+/// Reads an Avro UTF-8 string directly from `bytes` at `pos`.
+priv fn read_avro_string(
+    bytes: [u8],
+    mut pos: u64,
+    mut budget: DecodeBudget,
+) -> str fails { AvroError } {
+    let len: u64 = read_checked_len(bytes, mut pos, mut budget)?
+    let str_start: u64 = pos
+    let end: u64 = pos + len
+    let s: str = try {
+        std.bytes.to_str(bytes[str_start..end])?
+    } catch {
+        std.Malformed { at } => fail AvroError.InvalidUtf8 { at: str_start + at },
+    }
+    pos = end
+    s
+}
+
+/// Reads an Avro raw byte vector directly from `bytes` at `pos`.
+priv fn read_avro_bytes(
+    bytes: [u8],
+    mut pos: u64,
+    mut budget: DecodeBudget,
+) -> Vec<u8> fails { AvroError } {
+    let len: u64 = read_checked_len(bytes, mut pos, mut budget)?
+    let end: u64 = pos + len
+    let out: Vec<u8> = bytes[pos..end].to_vec()
+    pos = end
+    out
+}
+
+/// Decodes a block header for an Avro array or map: returns `(item_count, optional_byte_size)`.
+/// A count of `0` signals the end of the array/map. A negative count indicates that a varint
+/// `byte_size` follows immediately on the wire per Avro 1.11.
+priv fn read_block_header(
+    bytes: [u8],
+    mut pos: u64,
+) -> (u64, Option<u64>) fails { AvroError } {
+    let raw_count: i64 = read_varint_i64(bytes, mut pos)?
+    if raw_count == 0i64 {
+        return (0u64, .None)
+    }
+    if raw_count < 0i64 {
+        if raw_count == std.i64.MIN {
+            fail AvroError.IntegerOverflow {
+                message: "negative block count i64.MIN cannot be negated",
+            }
+        }
+        let size_pos: u64 = pos
+        let raw_size: i64 = read_varint_i64(bytes, mut pos)?
+        if raw_size < 0i64 {
+            fail AvroError.NegativeLength { len: raw_size, at: size_pos }
+        }
+        let byte_size: u64 = raw_size.to_u64()
+        if byte_size > bytes.len() - pos {
+            fail AvroError.UnexpectedEof { at: bytes.len() }
+        }
+        let count: u64 = (0i64 - raw_count).to_u64()
+        (count, .Some(byte_size))
+    } else {
+        (raw_count.to_u64(), .None)
+    }
+}
+
+/// Decodes an Avro datum for arena node `node_id` from `bytes` starting at `pos`.
+priv fn decode_node(
+    schema: SchemaSet,
+    node_id: u32,
+    bytes: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut budget: DecodeBudget,
+) -> Value fails { AvroError } {
+    if depth > budget.max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth: budget.max_depth }
+    }
+    let node: view SchemaNode = schema.nodes[node_id.to_u64()]
+    match node {
+        .Null => .Null,
+        .Boolean => {
+            if pos >= bytes.len() {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            let b: u8 = bytes[pos]
+            pos += 1u64
+            if b == 0u8 {
+                .Boolean(false)
+            } else if b == 1u8 {
+                .Boolean(true)
+            } else {
+                fail AvroError.InvalidBoolean { byte: b, at: pos - 1u64 }
+            }
+        },
+        .Int { .. } => .Int(read_varint_i32(bytes, mut pos)?),
+        .Long { .. } => .Long(read_varint_i64(bytes, mut pos)?),
+        .Float => {
+            if bytes.len() - pos < 4u64 {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            let bits: u32 = std.bytes.load_u32_le(bytes, pos)
+            pos += 4u64
+            .Float(std.f32.from_bits(bits))
+        },
+        .Double => {
+            if bytes.len() - pos < 8u64 {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            let bits: u64 = std.bytes.load_u64_le(bytes, pos)
+            pos += 8u64
+            .Double(std.f64.from_bits(bits))
+        },
+        .Bytes { .. } => .Bytes(read_avro_bytes(bytes, mut pos, mut budget)?),
+        .String { .. } => .String(read_avro_string(bytes, mut pos, mut budget)?),
+        .Fixed(fs) => {
+            let sz: u64 = fs.size.to_u64()
+            if sz > bytes.len() - pos {
+                fail AvroError.UnexpectedEof { at: bytes.len() }
+            }
+            debit_budget(mut budget, sz)?
+            let end: u64 = pos + sz
+            let out: Vec<u8> = bytes[pos..end].to_vec()
+            pos = end
+            .Fixed(move out)
+        },
+        .Enum(es) => {
+            let raw_idx: i32 = read_varint_i32(bytes, mut pos)?
+            if raw_idx < 0i32 || raw_idx.to_u64() >= es.symbols.len() {
+                fail AvroError.InvalidIndex {
+                    kind: "enum",
+                    index: raw_idx.to_i64(),
+                    max: es.symbols.len(),
+                }
+            }
+            let u_idx: u64 = raw_idx.to_u64()
+            .Enum(raw_idx.to_u32(), es.symbols[u_idx].clone())
+        },
+        .Union { variants } => {
+            let raw_idx: i64 = read_varint_i64(bytes, mut pos)?
+            if raw_idx < 0i64 || raw_idx.to_u64() >= variants.len() {
+                fail AvroError.InvalidIndex {
+                    kind: "union",
+                    index: raw_idx,
+                    max: variants.len(),
+                }
+            }
+            let u_idx: u64 = raw_idx.to_u64()
+            let inner: Value = decode_node(schema, variants[u_idx], bytes, mut pos, depth + 1u64, mut budget)?
+            .Union(raw_idx.to_u32(), move inner)
+        },
+        .Array { items } => {
+            let out: Vec<Value> = Vec.new<Value>()
+            while true {
+                let hdr: (u64, Option<u64>) = read_block_header(bytes, mut pos)?
+                let count: u64 = hdr.0
+                if count == 0u64 {
+                    break
+                }
+                debit_items(mut budget, count)?
+                let block_start: u64 = pos
+                for _ in 0u64..count {
+                    let elem: Value = decode_node(schema, items, bytes, mut pos, depth + 1u64, mut budget)?
+                    out.push(move elem)
+                }
+                match hdr.1 {
+                    .Some(expected_bytes) => {
+                        let consumed: u64 = pos - block_start
+                        if consumed != expected_bytes {
+                            fail AvroError.InvalidHeader {
+                                message: "array block declared ${expected_bytes} bytes, consumed ${consumed}",
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            .Array(move out)
+        },
+        .Map { values } => {
+            let out: Vec<(str, Value)> = Vec.new<(str, Value)>()
+            while true {
+                let hdr: (u64, Option<u64>) = read_block_header(bytes, mut pos)?
+                let count: u64 = hdr.0
+                if count == 0u64 {
+                    break
+                }
+                debit_items(mut budget, count)?
+                let block_start: u64 = pos
+                for _ in 0u64..count {
+                    let k: str = read_avro_string(bytes, mut pos, mut budget)?
+                    let v: Value = decode_node(schema, values, bytes, mut pos, depth + 1u64, mut budget)?
+                    out.push((k, move v))
+                }
+                match hdr.1 {
+                    .Some(expected_bytes) => {
+                        let consumed: u64 = pos - block_start
+                        if consumed != expected_bytes {
+                            fail AvroError.InvalidHeader {
+                                message: "map block declared ${expected_bytes} bytes, consumed ${consumed}",
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            .Map(move out)
+        },
+        .Record(rs) => {
+            let out: Vec<(str, Value)> = Vec.with_capacity<(str, Value)>(rs.fields.len())
+            for fi in 0u64..rs.fields.len() {
+                let rf: view RecordField = rs.fields[fi]
+                let fval: Value = decode_node(schema, rf.schema_id, bytes, mut pos, depth + 1u64, mut budget)?
+                out.push((rf.name.clone(), move fval))
+            }
+            .Record(move out)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Wire Skipper (used by Schema Resolution to drop unused fields)
+// ---------------------------------------------------------------------------
+
+/// Skips one Avro binary datum for arena node `node_id` in `bytes` starting at `pos` without
+/// allocating any `Value`s. Negative-count array/map blocks jump `byte_size` bytes in O(1).
+pub fn skip_datum(
+    schema: SchemaSet,
+    node_id: u32,
+    bytes: [u8],
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+) fails { AvroError } {
+    if depth > max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth }
+    }
+    let node: view SchemaNode = schema.nodes[node_id.to_u64()]
+    match node {
+        .Null => {},
+        .Boolean => {
+            if pos >= bytes.len() {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            let b: u8 = bytes[pos]
+            if b != 0u8 && b != 1u8 {
+                fail AvroError.InvalidBoolean { byte: b, at: pos }
+            }
+            pos += 1u64
+        },
+        .Int { .. } => {
+            let _ = read_varint_i32(bytes, mut pos)?
+        },
+        .Long { .. } => {
+            let _ = read_varint_i64(bytes, mut pos)?
+        },
+        .Float => {
+            if bytes.len() - pos < 4u64 {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            pos += 4u64
+        },
+        .Double => {
+            if bytes.len() - pos < 8u64 {
+                fail AvroError.UnexpectedEof { at: pos }
+            }
+            pos += 8u64
+        },
+        .Bytes { .. } | .String { .. } => {
+            let start_pos: u64 = pos
+            let raw_len: i64 = read_varint_i64(bytes, mut pos)?
+            if raw_len < 0i64 {
+                fail AvroError.NegativeLength { len: raw_len, at: start_pos }
+            }
+            let len: u64 = raw_len.to_u64()
+            if len > bytes.len() - pos {
+                fail AvroError.UnexpectedEof { at: bytes.len() }
+            }
+            pos += len
+        },
+        .Fixed(fs) => {
+            let sz: u64 = fs.size.to_u64()
+            if sz > bytes.len() - pos {
+                fail AvroError.UnexpectedEof { at: bytes.len() }
+            }
+            pos += sz
+        },
+        .Enum(es) => {
+            let idx: i32 = read_varint_i32(bytes, mut pos)?
+            if idx < 0i32 || idx.to_u64() >= es.symbols.len() {
+                fail AvroError.InvalidIndex {
+                    kind: "enum",
+                    index: idx.to_i64(),
+                    max: es.symbols.len(),
+                }
+            }
+        },
+        .Union { variants } => {
+            let idx: i64 = read_varint_i64(bytes, mut pos)?
+            if idx < 0i64 || idx.to_u64() >= variants.len() {
+                fail AvroError.InvalidIndex {
+                    kind: "union",
+                    index: idx,
+                    max: variants.len(),
+                }
+            }
+            skip_datum(schema, variants[idx.to_u64()], bytes, mut pos, depth + 1u64, max_depth)?
+        },
+        .Array { items } => {
+            while true {
+                let hdr: (u64, Option<u64>) = read_block_header(bytes, mut pos)?
+                let count: u64 = hdr.0
+                if count == 0u64 {
+                    break
+                }
+                match hdr.1 {
+                    .Some(byte_size) => {
+                        // O(1) skip using the negative-block byte-size prefix.
+                        pos += byte_size
+                    },
+                    .None => {
+                        for _ in 0u64..count {
+                            skip_datum(schema, items, bytes, mut pos, depth + 1u64, max_depth)?
+                        }
+                    },
+                }
+            }
+        },
+        .Map { values } => {
+            while true {
+                let hdr: (u64, Option<u64>) = read_block_header(bytes, mut pos)?
+                let count: u64 = hdr.0
+                if count == 0u64 {
+                    break
+                }
+                match hdr.1 {
+                    .Some(byte_size) => {
+                        pos += byte_size
+                    },
+                    .None => {
+                        for _ in 0u64..count {
+                            let kpos: u64 = pos
+                            let klen_i: i64 = read_varint_i64(bytes, mut pos)?
+                            if klen_i < 0i64 {
+                                fail AvroError.NegativeLength { len: klen_i, at: kpos }
+                            }
+                            let klen: u64 = klen_i.to_u64()
+                            if klen > bytes.len() - pos {
+                                fail AvroError.UnexpectedEof { at: bytes.len() }
+                            }
+                            pos += klen
+                            skip_datum(schema, values, bytes, mut pos, depth + 1u64, max_depth)?
+                        }
+                    },
+                }
+            }
+        },
+        .Record(rs) => {
+            for fi in 0u64..rs.fields.len() {
+                skip_datum(schema, rs.fields[fi].schema_id, bytes, mut pos, depth + 1u64, max_depth)?
+            }
+        },
+    }
+}

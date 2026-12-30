@@ -1,0 +1,452 @@
+/// Comprehensive schema parsing, validation, namespace/alias resolution, recursive arena,
+/// logical types, Parsing Canonical Form (PCF), Rabin 64-bit fingerprint, and Single-Object
+/// Encoding tests (including vectors ported from `apache/avro-rs`).
+namespace avro
+
+priv fn assert_valid_schema(raw: str) needs { std.r#test.Asserts } {
+    let res: Result<SchemaSet, AvroError> = try SchemaSet.parse(raw)
+    assert res.is_ok()
+}
+
+priv fn assert_invalid_schema(raw: str) needs { std.r#test.Asserts } {
+    let res: Result<SchemaSet, AvroError> = try SchemaSet.parse(raw)
+    assert res.is_err()
+}
+
+test "primitive schemas valid and invalid (avro-rs PRIMITIVE_EXAMPLES)" {
+    let valid: [str; 16] = [
+        "\"null\"",
+        "{\"type\": \"null\"}",
+        "\"boolean\"",
+        "{\"type\": \"boolean\"}",
+        "\"string\"",
+        "{\"type\": \"string\"}",
+        "\"bytes\"",
+        "{\"type\": \"bytes\"}",
+        "\"int\"",
+        "{\"type\": \"int\"}",
+        "\"long\"",
+        "{\"type\": \"long\"}",
+        "\"float\"",
+        "{\"type\": \"float\"}",
+        "\"double\"",
+        "{\"type\": \"double\"}",
+    ]
+    for i in 0u64..16u64 {
+        assert_valid_schema(valid[i])
+    }
+
+    let invalid: [str; 6] = [
+        "\"true\"",
+        "true",
+        "123",
+        "null",
+        "{\"no_type\": \"test\"}",
+        "{\"type\": \"panther\"}",
+    ]
+    for i in 0u64..6u64 {
+        assert_invalid_schema(invalid[i])
+    }
+}
+
+test "fixed, enum, array, map, record schemas valid and invalid (avro-rs examples)" {
+    // Fixed
+    assert_valid_schema("{\"type\": \"fixed\", \"name\": \"Test\", \"size\": 1}")
+    assert_valid_schema("{\"type\": \"fixed\", \"name\": \"MyFixed\", \"namespace\": \"org.apache.hadoop.avro\", \"size\": 1}")
+    assert_valid_schema("{\"type\": \"fixed\", \"name\": \"ZeroFixed\", \"size\": 0}")
+    assert_invalid_schema("{\"type\": \"fixed\", \"name\": \"MissingSize\"}")
+    assert_invalid_schema("{\"type\": \"fixed\", \"size\": 314}")
+    assert_invalid_schema("{\"type\": \"fixed\", \"name\": \"Neg\", \"size\": -1}")
+
+    // Enum
+    assert_valid_schema("{\"type\": \"enum\", \"name\": \"Test\", \"symbols\": [\"A\", \"B\"]}")
+    assert_valid_schema("{\"type\": \"enum\", \"name\": \"Test\", \"symbols\": [\"A\", \"B\"], \"default\": \"B\"}")
+    assert_invalid_schema("{\"type\": \"enum\", \"name\": \"Status\", \"symbols\": \"Normal Caution Critical\"}")
+    assert_invalid_schema("{\"type\": \"enum\", \"name\": [0, 1, 1], \"symbols\": [\"A\"]}")
+    assert_invalid_schema("{\"type\": \"enum\", \"symbols\": [\"A\", \"B\"]}")
+    assert_invalid_schema("{\"type\": \"enum\", \"name\": \"Test\", \"symbols\": [\"AA\", \"AA\"]}")
+    assert_invalid_schema("{\"type\": \"enum\", \"name\": \"Test\", \"symbols\": [\"A\", \"B\"], \"default\": \"C\"}")
+    assert_invalid_schema("{\"type\": \"enum\", \"name\": \"Test\", \"symbols\": [\"1bad\"]}")
+
+    // Array & Map
+    assert_valid_schema("{\"type\": \"array\", \"items\": \"long\"}")
+    assert_valid_schema("{\"type\": \"array\", \"items\": {\"type\": \"enum\", \"name\": \"Test\", \"symbols\": [\"A\", \"B\"]}}")
+    assert_invalid_schema("{\"type\": \"array\"}")
+    assert_valid_schema("{\"type\": \"map\", \"values\": \"long\"}")
+    assert_valid_schema("{\"type\": \"map\", \"values\": {\"type\": \"enum\", \"name\": \"Test\", \"symbols\": [\"A\", \"B\"]}}")
+    assert_invalid_schema("{\"type\": \"map\"}")
+
+    // Record
+    assert_valid_schema("{\"type\": \"record\", \"name\": \"Test\", \"fields\": [{\"name\": \"f\", \"type\": \"long\"}]}")
+    assert_valid_schema("{\"type\": \"record\", \"name\": \"TestOrder\", \"fields\": [{\"name\": \"a\", \"type\": \"int\", \"order\": \"ascending\"}, {\"name\": \"b\", \"type\": \"int\", \"order\": \"descending\"}, {\"name\": \"c\", \"type\": \"int\", \"order\": \"ignore\"}]}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"BadOrder\", \"fields\": [{\"name\": \"a\", \"type\": \"int\", \"order\": \"sideways\"}]}")
+    assert_invalid_schema("{\"type\": \"error\", \"name\": \"Test\", \"fields\": [{\"name\": \"f\", \"type\": \"long\"}]}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"Address\", \"fields\": [{\"type\": \"string\"}]}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"Event\", \"fields\": [{\"name\": \"Sponsor\"}]}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"DupField\", \"fields\": [{\"name\": \"a\", \"type\": \"int\"}, {\"name\": \"a\", \"type\": \"long\"}]}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"int\", \"fields\": []}")
+}
+
+test "union validation rejects empty, nested, and duplicate types/names" {
+    assert_valid_schema("[\"string\", \"null\", \"long\"]")
+    assert_valid_schema("[{\"type\": \"fixed\", \"name\": \"IPv6\", \"size\": 16}, {\"type\": \"fixed\", \"name\": \"IPv4\", \"size\": 4}]")
+    assert_valid_schema("[{\"type\": \"record\", \"name\": \"ns1.Item\", \"fields\": []}, {\"type\": \"record\", \"name\": \"ns2.Item\", \"fields\": []}]")
+
+    assert_invalid_schema("[]")
+    assert_invalid_schema("[\"null\", \"null\"]")
+    assert_invalid_schema("[\"long\", \"long\"]")
+    assert_invalid_schema("[[\"null\", \"int\"], \"string\"]")
+    assert_invalid_schema("[{\"type\": \"array\", \"items\": \"long\"}, {\"type\": \"array\", \"items\": \"string\"}]")
+    assert_invalid_schema("[{\"type\": \"map\", \"values\": \"long\"}, {\"type\": \"map\", \"values\": \"string\"}]")
+    // Logical types share the underlying Avro type for union uniqueness
+    assert_invalid_schema("[\"int\", {\"type\": \"int\", \"logicalType\": \"date\"}]")
+    assert_invalid_schema("[{\"type\": \"fixed\", \"name\": \"Dup\", \"size\": 4}, \"Dup\"]")
+}
+
+test "namespace inheritance, explicit empty namespace, leading dot, and name validation" {
+    let raw: str = """
+    {
+      "type": "record",
+      "name": "Outer",
+      "namespace": "com.example",
+      "fields": [
+        {
+          "name": "inherited",
+          "type": {
+            "type": "record",
+            "name": "Inner",
+            "fields": [{"name": "x", "type": "int"}]
+          }
+        },
+        {
+          "name": "reused",
+          "type": "Inner"
+        },
+        {
+          "name": "cleared_ns",
+          "type": {
+            "type": "fixed",
+            "name": "RawKey",
+            "namespace": "",
+            "size": 8
+          }
+        },
+        {
+          "name": "leading_dot_ref",
+          "type": ".RawKey"
+        },
+        {
+          "name": "qualified_override",
+          "type": {
+            "type": "enum",
+            "name": "other.ns.Color",
+            "namespace": "ignored.ns",
+            "symbols": ["RED", "BLUE"],
+            "aliases": ["OldColor", "legacy.Shade"]
+          }
+        }
+      ]
+    }
+    """
+    let s: SchemaSet = SchemaSet.parse(raw)?
+    assert s.lookup_name("com.example.Outer") is .Some(_)
+    assert s.lookup_name("com.example.Inner") is .Some(_)
+    assert s.lookup_name("RawKey") is .Some(_)
+    let color_id: u32 = match s.lookup_name("other.ns.Color") {
+        .Some(id) => id,
+        .None => {
+            assert false
+            0u32
+        },
+    }
+    match s.node(color_id) {
+        .Enum(es) => {
+            assert es.fullname == "other.ns.Color"
+            assert es.name == "Color"
+            assert es.ns == .Some("other.ns")
+            assert es.aliases.len() == 2u64
+            assert es.aliases[0u64] == "other.ns.OldColor"
+            assert es.aliases[1u64] == "legacy.Shade"
+        },
+        _ => assert false,
+    }
+
+    // Invalid names and namespaces (avro-rs AVRO-3897 & AVRO-3900)
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"com-example\", \"fields\": []}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"ns.0.record1\", \"fields\": []}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"ns..record1\", \"fields\": []}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"ok\", \"namespace\": \"com-example\", \"fields\": []}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \".\", \"fields\": []}")
+}
+
+test "recursive schemas (LinkedList, Tree, Lisp/Cons) resolve directly in flat arena" {
+    let ll_json: str = """
+    {
+      "type": "record",
+      "name": "Node",
+      "namespace": "org.list",
+      "fields": [
+        {"name": "value", "type": "long"},
+        {"name": "next", "type": ["null", "Node"], "default": null}
+      ]
+    }
+    """
+    let ll: SchemaSet = SchemaSet.parse(ll_json)?
+    assert ll.root == 0u32
+    match ll.root_node() {
+        .Record(rs) => {
+            assert rs.fullname == "org.list.Node"
+            let next_id: u32 = rs.fields[1u64].schema_id
+            match ll.node(next_id) {
+                .Union { variants } => {
+                    assert variants.len() == 2u64
+                    assert ll.node(variants[0u64]) is .Null
+                    // Recursive branch points directly back to arena node 0 without Ref indirection!
+                    assert variants[1u64] == 0u32
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Tree and mutual Lisp/Cons recursion from avro-rs RECORD_EXAMPLES
+    assert_valid_schema("""
+    {
+      "type": "record",
+      "name": "Tree",
+      "fields": [
+        {"name": "label", "type": "string"},
+        {"name": "children", "type": {"type": "array", "items": "Tree"}}
+      ]
+    }
+    """)
+    assert_valid_schema("""
+    {
+      "type": "record",
+      "name": "Lisp",
+      "fields": [
+        {
+          "name": "value",
+          "type": [
+            "null", "string",
+            {
+              "type": "record",
+              "name": "Cons",
+              "fields": [
+                {"name": "car", "type": "Lisp"},
+                {"name": "cdr", "type": "Lisp"}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+    """)
+}
+
+test "parse_list supports cross-referencing and mutually recursive schemas in any order" {
+    let a: str = "{\"name\": \"A\", \"namespace\": \"pkg\", \"type\": \"record\", \"fields\": [{\"name\": \"b\", \"type\": [\"null\", \"B\"]}]}"
+    let b: str = "{\"name\": \"B\", \"namespace\": \"pkg\", \"type\": \"record\", \"fields\": [{\"name\": \"a\", \"type\": [\"null\", \"A\"]}]}"
+    let list_ab: Vec<SchemaSet> = SchemaSet.parse_list([a.clone(), b.clone()])?
+    let list_ba: Vec<SchemaSet> = SchemaSet.parse_list([b, a])?
+    assert list_ab.len() == 2u64
+    assert list_ba.len() == 2u64
+    assert list_ab[0u64].canonical_form() == list_ba[1u64].canonical_form()
+    assert list_ab[1u64].canonical_form() == list_ba[0u64].canonical_form()
+}
+
+test "all Avro 1.11 logical types parse and invalid logical types fall back to underlying type" {
+    let s_dec_bytes: SchemaSet = SchemaSet.parse("{\"type\": \"bytes\", \"logicalType\": \"decimal\", \"precision\": 10, \"scale\": 2}")?
+    assert s_dec_bytes.root_node().logical_type() == .Decimal { precision: 10u32, scale: 2u32 }
+
+    let s_dec_fixed: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"Money\", \"size\": 8, \"logicalType\": \"decimal\", \"precision\": 18, \"scale\": 4}")?
+    assert s_dec_fixed.root_node().logical_type() == .Decimal { precision: 18u32, scale: 4u32 }
+
+    // Invalid decimal: scale > precision falls back to plain bytes per Avro 1.11 spec
+    let s_dec_bad: SchemaSet = SchemaSet.parse("{\"type\": \"bytes\", \"logicalType\": \"decimal\", \"precision\": 2, \"scale\": 5}")?
+    assert s_dec_bad.root_node().logical_type() == .None
+
+    // Invalid decimal on fixed: precision 10 cannot fit in 2 bytes (max 4 digits) -> falls back
+    let s_dec_small: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"Tiny\", \"size\": 2, \"logicalType\": \"decimal\", \"precision\": 10, \"scale\": 0}")?
+    assert s_dec_small.root_node().logical_type() == .None
+
+    let s_uuid: SchemaSet = SchemaSet.parse("{\"type\": \"string\", \"logicalType\": \"uuid\"}")?
+    assert s_uuid.root_node().logical_type() == .Uuid
+
+    let s_date: SchemaSet = SchemaSet.parse("{\"type\": \"int\", \"logicalType\": \"date\"}")?
+    assert s_date.root_node().logical_type() == .Date
+
+    let s_tms: SchemaSet = SchemaSet.parse("{\"type\": \"int\", \"logicalType\": \"time-millis\"}")?
+    assert s_tms.root_node().logical_type() == .TimeMillis
+
+    let s_tmu: SchemaSet = SchemaSet.parse("{\"type\": \"long\", \"logicalType\": \"time-micros\"}")?
+    assert s_tmu.root_node().logical_type() == .TimeMicros
+
+    let s_tsms: SchemaSet = SchemaSet.parse("{\"type\": \"long\", \"logicalType\": \"timestamp-millis\"}")?
+    assert s_tsms.root_node().logical_type() == .TimestampMillis
+
+    let s_tsmu: SchemaSet = SchemaSet.parse("{\"type\": \"long\", \"logicalType\": \"timestamp-micros\"}")?
+    assert s_tsmu.root_node().logical_type() == .TimestampMicros
+
+    let s_ltsms: SchemaSet = SchemaSet.parse("{\"type\": \"long\", \"logicalType\": \"local-timestamp-millis\"}")?
+    assert s_ltsms.root_node().logical_type() == .LocalTimestampMillis
+
+    let s_ltsmu: SchemaSet = SchemaSet.parse("{\"type\": \"long\", \"logicalType\": \"local-timestamp-micros\"}")?
+    assert s_ltsmu.root_node().logical_type() == .LocalTimestampMicros
+
+    let s_dur: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"Dur\", \"size\": 12, \"logicalType\": \"duration\"}")?
+    assert s_dur.root_node().logical_type() == .Duration
+
+    // Duration with wrong fixed size (8 != 12) falls back to plain fixed
+    let s_dur_bad: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"BadDur\", \"size\": 8, \"logicalType\": \"duration\"}")?
+    assert s_dur_bad.root_node().logical_type() == .None
+
+    // Unknown logicalType falls back to underlying type
+    let s_unknown_lt: SchemaSet = SchemaSet.parse("{\"type\": \"string\", \"logicalType\": \"custom-future-type\"}")?
+    assert s_unknown_lt.root_node().logical_type() == .None
+}
+
+test "Parsing Canonical Form (PCF) and Rabin 64-bit fingerprint official Avro spec vectors" {
+    // Official vectors from apache/avro share/test/data/schema-tests.txt & avro-rs/src/rabin.rs
+    let s_null: SchemaSet = SchemaSet.parse("{\"type\": \"null\", \"doc\": \"ignored\"}")?
+    assert s_null.canonical_form() == "\"null\""
+    assert rabin_fingerprint_schema_i64(s_null) == 7195948357588979594i64
+
+    let s_bool: SchemaSet = SchemaSet.parse("\"boolean\"")?
+    assert s_bool.canonical_form() == "\"boolean\""
+    assert rabin_fingerprint_schema_i64(s_bool) == -6970731678124411036i64
+
+    let s_fixed: SchemaSet = SchemaSet.parse("{\"doc\": \"hi\", \"size\": 15, \"type\": \"fixed\", \"name\": \"foo\", \"aliases\": [\"bar\"]}")?
+    assert s_fixed.canonical_form() == "{\"name\":\"foo\",\"type\":\"fixed\",\"size\":15}"
+    assert rabin_fingerprint_schema_i64(s_fixed) == 1756455273707447556i64
+
+    let s_pig: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "PigValue",
+      "doc": "recursive pig value",
+      "fields": [
+        {"name": "value", "type": ["null", "int", "long", "PigValue"], "default": null}
+      ]
+    }
+    """)?
+    assert s_pig.canonical_form() == "{\"name\":\"PigValue\",\"type\":\"record\",\"fields\":[{\"name\":\"value\",\"type\":[\"null\",\"int\",\"long\",\"PigValue\"]}]}"
+    assert rabin_fingerprint_schema_i64(s_pig) == -1759257747318642341i64
+
+    // Raw Rabin digest vector from avro-rs/src/rabin.rs doc test
+    let hw_le: [u8; 8] = rabin_fingerprint_le("hello world")
+    assert hw_le == [0x60u8, 0x33u8, 0x5bu8, 0xa6u8, 0xd0u8, 0x41u8, 0x55u8, 0x28u8]
+    assert rabin_fingerprint_i64("hello world") == 2906301498937520992i64
+
+    // Reparsing canonical_form and to_json_schema produces identical canonical forms
+    let reparsed: SchemaSet = SchemaSet.parse(s_pig.canonical_form())?
+    assert reparsed.canonical_form() == s_pig.canonical_form()
+    let reparsed_full: SchemaSet = SchemaSet.parse(s_pig.to_json_schema())?
+    assert reparsed_full.canonical_form() == s_pig.canonical_form()
+}
+
+test "Single-Object Encoding header vector (avro-rs headers.rs) and roundtrip" {
+    let s: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "test",
+      "fields": [
+        {"name": "a", "type": "long", "default": 42},
+        {"name": "b", "type": "string"}
+      ]
+    }
+    """)?
+    let hdr: [u8; 10] = single_object_header(s)
+    assert hdr == [195u8, 1u8, 232u8, 198u8, 194u8, 12u8, 97u8, 95u8, 44u8, 71u8]
+
+    let val: Value = .Record([("a", .Long(99i64)), ("b", .String("hello"))])
+    let wire: Vec<u8> = encode_single_object(s, val)?
+    assert parse_single_object_header(wire.view_of())? == rabin_fingerprint(s)
+    let decoded: Value = decode_single_object(s, wire.view_of())?
+    assert decoded == val
+
+    // Fingerprint mismatch is rejected
+    let other_schema: SchemaSet = SchemaSet.parse("\"long\"")?
+    let mismatch: Result<Value, AvroError> = try decode_single_object(other_schema, wire.view_of())
+    assert mismatch is .Err(.FingerprintMismatch { .. })
+
+    // Bad magic and short header are rejected
+    let bad_magic: Result<u64, AvroError> = try parse_single_object_header([0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert bad_magic is .Err(.InvalidMagic { .. })
+    let short_hdr: Result<u64, AvroError> = try parse_single_object_header([0xC3u8, 0x01u8, 0u8])
+    assert short_hdr is .Err(.InvalidHeader { .. })
+
+    // Single-Object Encoding with schema resolution (writer v1 -> reader v2)
+    let reader_v2: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "test",
+      "fields": [
+        {"name": "b", "type": "string"},
+        {"name": "a", "type": "double"},
+        {"name": "c", "type": "int", "default": 7}
+      ]
+    }
+    """)?
+    let evolved: Value = decode_single_object_with_resolution(s, reader_v2, wire.view_of())?
+    assert evolved == .Record([("b", .String("hello")), ("a", .Double(99.0)), ("c", .Int(7i32))])
+}
+
+test "HandshakeRequest reuse, nested type wrapper, duplicate named types, and invalid defaults" {
+    // HandshakeRequest from avro-rs RECORD_EXAMPLES (defines MD5 once and reuses by short name in namespace)
+    let hs: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "HandshakeRequest",
+      "namespace": "org.apache.avro.ipc",
+      "fields": [
+        {"name": "clientHash", "type": {"type": "fixed", "name": "MD5", "size": 16}},
+        {"name": "clientProtocol", "type": ["null", "string"]},
+        {"name": "serverHash", "type": "MD5"},
+        {"name": "meta", "type": ["null", {"type": "map", "values": "bytes"}]}
+      ]
+    }
+    """)?
+    assert hs.lookup_name("org.apache.avro.ipc.MD5") is .Some(_)
+    // PCF emits full fixed definition on clientHash and short fullname reference on serverHash!
+    let pcf: str = hs.canonical_form()
+    assert pcf.contains("{\"name\":\"clientHash\",\"type\":{\"name\":\"org.apache.avro.ipc.MD5\",\"type\":\"fixed\",\"size\":16}}")
+    assert pcf.contains("{\"name\":\"serverHash\",\"type\":\"org.apache.avro.ipc.MD5\"}")
+
+    // Nested {"type": {"type": "string"}} wrapper
+    let wrapped: SchemaSet = SchemaSet.parse("{\"type\": {\"type\": \"string\"}}")?
+    assert wrapped.canonical_form() == "\"string\""
+
+    // Redefining the same fullname twice in one schema fails with DuplicateName
+    let dup_res: Result<SchemaSet, AvroError> = try SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Holder",
+      "fields": [
+        {"name": "a", "type": {"type": "fixed", "name": "F", "size": 4}},
+        {"name": "b", "type": {"type": "fixed", "name": "F", "size": 4}}
+      ]
+    }
+    """)
+    assert dup_res is .Err(.DuplicateName { .. })
+
+    // Invalid record field default rejected at schema parse time
+    let bad_def: Result<SchemaSet, AvroError> = try SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "BadDef",
+      "fields": [
+        {"name": "n", "type": "int", "default": "not-an-int"}
+      ]
+    }
+    """)
+    assert bad_def is .Err(.InvalidDefault { .. })
+
+    // Union defaults with null at start/middle/end (avro-rs UNION_EXAMPLES)
+    assert_valid_schema("{\"type\": \"record\", \"name\": \"U1\", \"fields\": [{\"name\": \"x\", \"type\": [\"null\", \"string\"], \"default\": null}]}")
+    assert_valid_schema("{\"type\": \"record\", \"name\": \"U2\", \"fields\": [{\"name\": \"x\", \"type\": [\"string\", \"long\"], \"default\": \"bar\"}]}")
+    assert_valid_schema("{\"type\": \"record\", \"name\": \"U3\", \"fields\": [{\"name\": \"x\", \"type\": [\"long\", \"string\"], \"default\": 1}]}")
+    assert_invalid_schema("{\"type\": \"record\", \"name\": \"U4\", \"fields\": [{\"name\": \"x\", \"type\": [\"string\", \"null\"], \"default\": true}]}")
+}
+

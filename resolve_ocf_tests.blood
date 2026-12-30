@@ -1,0 +1,397 @@
+/// Comprehensive Schema Resolution / Evolution, Compatibility Checker, and Object Container
+/// File (OCF) tests (including custom `service CompressionCodec` layer and DoS protection).
+namespace avro
+
+// ---------------------------------------------------------------------------
+// Schema Resolution & Evolution Tests (Avro 1.11)
+// ---------------------------------------------------------------------------
+
+test "numeric promotions (int->long/float/double, long->float/double, float->double) and string<->bytes" {
+    let schemas: [str; 4] = ["\"int\"", "\"long\"", "\"float\"", "\"double\""]
+    let values: [Value; 4] = [.Int(219i32), .Long(219i64), .Float(219.0f32), .Double(219.0)]
+
+    for i in 0u64..4u64 {
+        let ws: SchemaSet = SchemaSet.parse(schemas[i])?
+        let encoded: Vec<u8> = encode(ws, values[i])?
+        for j in (i + 1u64)..4u64 {
+            let rs: SchemaSet = SchemaSet.parse(schemas[j])?
+            assert check_compatibility(ws, rs)? == .Full
+            let decoded: Value = decode_with_resolution(ws, rs, encoded.view_of())?
+            assert decoded == values[j]
+            // Reverse down-promotion must be incompatible
+            assert !can_read(rs, ws)
+            assert (try decode_with_resolution(rs, ws, encode(rs, values[j])?.view_of())).is_err()
+        }
+    }
+
+    // string <-> bytes
+    let s_str: SchemaSet = SchemaSet.parse("\"string\"")?
+    let s_bytes: SchemaSet = SchemaSet.parse("\"bytes\"")?
+    let str_wire: Vec<u8> = encode(s_str, .String("hello"))?
+    assert decode_with_resolution(s_str, s_bytes, str_wire.view_of())? == .Bytes([104u8, 101u8, 108u8, 108u8, 111u8])
+    let bytes_wire: Vec<u8> = encode(s_bytes, .Bytes([104u8, 101u8, 108u8, 108u8, 111u8]))?
+    assert decode_with_resolution(s_bytes, s_str, bytes_wire.view_of())? == .String("hello")
+    // Invalid UTF-8 bytes promoted to string fails with InvalidUtf8
+    let bad_utf8_wire: Vec<u8> = encode(s_bytes, .Bytes([0xFFu8, 0xFEu8]))?
+    assert (try decode_with_resolution(s_bytes, s_str, bad_utf8_wire.view_of())) is .Err(.InvalidUtf8 { .. })
+}
+
+test "record evolution: projection, field reordering, dropped complex fields, and defaults for all types" {
+    let writer: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Test",
+      "fields": [
+        {"name": "A", "type": "int"},
+        {"name": "B", "type": {"type": "array", "items": "string"}},
+        {"name": "C", "type": "int"},
+        {"name": "D", "type": "int"},
+        {"name": "E", "type": "int"},
+        {"name": "F", "type": "int"}
+      ]
+    }
+    """)?
+    let datum: Value = .Record([
+        ("A", .Int(1i32)),
+        ("B", .Array([.String("drop1"), .String("drop2")])),
+        ("C", .Int(3i32)),
+        ("D", .Int(4i32)),
+        ("E", .Int(5i32)),
+        ("F", .Int(6i32)),
+    ])
+    let wire: Vec<u8> = encode(writer, datum)?
+
+    // Projection & reordering (drops A, B, C, D and swaps F, E)
+    let reader_proj: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Test",
+      "fields": [
+        {"name": "F", "type": "long"},
+        {"name": "E", "type": "double"}
+      ]
+    }
+    """)?
+    assert check_compatibility(writer, reader_proj)? == .Full
+    let resolved_proj: Value = decode_with_resolution(writer, reader_proj, wire.view_of())?
+    assert resolved_proj == .Record([("F", .Long(6i64)), ("E", .Double(5.0))])
+
+    // Adding new fields with defaults across all Avro types (avro-rs tests/io.rs default_value_examples)
+    let reader_defs: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Test",
+      "fields": [
+        {"name": "F", "type": "int"},
+        {"name": "d_null", "type": "null", "default": null},
+        {"name": "d_bool", "type": "boolean", "default": true},
+        {"name": "d_int", "type": "int", "default": 5},
+        {"name": "d_long", "type": "long", "default": 42},
+        {"name": "d_float", "type": "float", "default": "Infinity"},
+        {"name": "d_double", "type": "double", "default": 1.5},
+        {"name": "d_str", "type": "string", "default": "foo"},
+        {"name": "d_bytes", "type": "bytes", "default": "\\u00FF\\u0000"},
+        {"name": "d_fixed", "type": {"type": "fixed", "name": "Fx", "size": 2}, "default": "\\u00FF\\u0000"},
+        {"name": "d_enum", "type": {"type": "enum", "name": "En", "symbols": ["FOO", "BAR"]}, "default": "BAR"},
+        {"name": "d_arr", "type": {"type": "array", "items": "int"}, "default": [1, 2]},
+        {"name": "d_map", "type": {"type": "map", "values": "int"}, "default": {"k": 9}},
+        {"name": "d_union", "type": ["null", "string"], "default": null},
+        {"name": "d_rec", "type": {"type": "record", "name": "Sub", "fields": [{"name": "x", "type": "int"}]}, "default": {"x": 7}}
+      ]
+    }
+    """)?
+    let resolved_defs: Value = decode_with_resolution(writer, reader_defs, wire.view_of())?
+    assert resolved_defs == .Record([
+        ("F", .Int(6i32)),
+        ("d_null", .Null),
+        ("d_bool", .Boolean(true)),
+        ("d_int", .Int(5i32)),
+        ("d_long", .Long(42i64)),
+        ("d_float", .Float(std.f32.INFINITY)),
+        ("d_double", .Double(1.5)),
+        ("d_str", .String("foo")),
+        ("d_bytes", .Bytes([255u8, 0u8])),
+        ("d_fixed", .Fixed([255u8, 0u8])),
+        ("d_enum", .Enum(1u32, "BAR")),
+        ("d_arr", .Array([.Int(1i32), .Int(2i32)])),
+        ("d_map", .Map([("k", .Int(9i32))])),
+        ("d_union", .Union(0u32, .Null)),
+        ("d_rec", .Record([("x", .Int(7i32))])),
+    ])
+
+    // Missing field with NO default must fail
+    let reader_missing: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Test",
+      "fields": [{"name": "H", "type": "int"}]
+    }
+    """)?
+    assert !can_read(writer, reader_missing)
+    assert (try decode_with_resolution(writer, reader_missing, wire.view_of())) is .Err(.ResolutionError { .. })
+}
+
+test "aliases (type aliases and field aliases), enum defaults, and union resolution" {
+    // Record renamed across namespaces + field renamed via aliases
+    let w_rec: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "OldUser",
+      "namespace": "v1",
+      "fields": [
+        {"name": "user_id", "type": "int"},
+        {"name": "role", "type": {"type": "enum", "name": "OldRole", "symbols": ["ADMIN", "GUEST", "LEGACY"]}}
+      ]
+    }
+    """)?
+    let r_rec: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "User",
+      "namespace": "v2",
+      "aliases": ["v1.OldUser"],
+      "fields": [
+        {"name": "id", "type": "long", "aliases": ["user_id"]},
+        {"name": "role", "type": {"type": "enum", "name": "Role", "aliases": ["v1.OldRole"], "symbols": ["GUEST", "ADMIN", "UNKNOWN"], "default": "UNKNOWN"}}
+      ]
+    }
+    """)?
+    assert check_compatibility(w_rec, r_rec)? == .Full
+
+    // ADMIN remaps from writer idx 0 -> reader idx 1
+    let w1: Vec<u8> = encode(w_rec, .Record([("user_id", .Int(10i32)), ("role", .Enum(0u32, "ADMIN"))]))?
+    assert decode_with_resolution(w_rec, r_rec, w1.view_of())? == .Record([("id", .Long(10i64)), ("role", .Enum(1u32, "ADMIN"))])
+
+    // LEGACY is unknown in reader -> falls back to enum default UNKNOWN (idx 2)
+    let w2: Vec<u8> = encode(w_rec, .Record([("user_id", .Int(11i32)), ("role", .Enum(2u32, "LEGACY"))]))?
+    assert decode_with_resolution(w_rec, r_rec, w2.view_of())? == .Record([("id", .Long(11i64)), ("role", .Enum(2u32, "UNKNOWN"))])
+
+    // Without enum default, unknown writer symbol fails
+    let w_enum: SchemaSet = SchemaSet.parse("{\"type\": \"enum\", \"name\": \"E\", \"symbols\": [\"FOO\", \"BAR\"]}")?
+    let r_enum: SchemaSet = SchemaSet.parse("{\"type\": \"enum\", \"name\": \"E\", \"symbols\": [\"BAR\", \"BAZ\"]}")?
+    assert check_compatibility(w_enum, r_enum)? == .Partial
+    let w_foo: Vec<u8> = encode(w_enum, .Enum(0u32, "FOO"))?
+    assert (try decode_with_resolution(w_enum, r_enum, w_foo.view_of())) is .Err(.ResolutionError { .. })
+    let w_bar: Vec<u8> = encode(w_enum, .Enum(1u32, "BAR"))?
+    assert decode_with_resolution(w_enum, r_enum, w_bar.view_of())? == .Enum(0u32, "BAR")
+
+    // Union evolution: non-union writer -> reader union (exact-first vs promotion)
+    let w_int: SchemaSet = SchemaSet.parse("\"int\"")?
+    let r_exact: SchemaSet = SchemaSet.parse("[\"long\", \"int\"]")?
+    let r_promo: SchemaSet = SchemaSet.parse("[\"string\", \"long\", \"double\"]")?
+    let enc_42: Vec<u8> = encode(w_int, .Int(42i32))?
+    // Exact match chooses branch 1 (`int`) losslessly!
+    assert decode_with_resolution(w_int, r_exact, enc_42.view_of())? == .Union(1u32, .Int(42i32))
+    // Promotion chooses branch 1 (`long`)!
+    assert decode_with_resolution(w_int, r_promo, enc_42.view_of())? == .Union(1u32, .Long(42i64))
+
+    // Writer union -> non-union reader (partial compatibility)
+    let w_union: SchemaSet = SchemaSet.parse("[\"int\", \"string\"]")?
+    assert check_compatibility(w_union, w_int)? == .Partial
+    let enc_u_int: Vec<u8> = encode(w_union, .Union(0u32, .Int(7i32)))?
+    assert decode_with_resolution(w_union, w_int, enc_u_int.view_of())? == .Int(7i32)
+    let enc_u_str: Vec<u8> = encode(w_union, .Union(1u32, .String("nope")))?
+    assert (try decode_with_resolution(w_union, w_int, enc_u_str.view_of())) is .Err(.ResolutionError { .. })
+
+    // Union-to-union reordering + promotion
+    let r_union2: SchemaSet = SchemaSet.parse("[\"null\", \"string\", \"long\"]")?
+    assert check_compatibility(w_union, r_union2)? == .Full
+    assert decode_with_resolution(w_union, r_union2, enc_u_int.view_of())? == .Union(2u32, .Long(7i64))
+    assert decode_with_resolution(w_union, r_union2, enc_u_str.view_of())? == .Union(1u32, .String("nope"))
+
+    // Mutual compatibility check + recursive schema compatibility
+    let rec_a: SchemaSet = SchemaSet.parse("{\"type\": \"record\", \"name\": \"N\", \"fields\": [{\"name\": \"v\", \"type\": \"int\"}, {\"name\": \"next\", \"type\": [\"null\", \"N\"], \"default\": null}]}")?
+    let rec_b: SchemaSet = SchemaSet.parse("{\"type\": \"record\", \"name\": \"N\", \"fields\": [{\"name\": \"v\", \"type\": \"long\"}, {\"name\": \"tag\", \"type\": \"string\", \"default\": \"def\"}, {\"name\": \"next\", \"type\": [\"null\", \"N\"], \"default\": null}]}")?
+    assert check_compatibility(rec_a, rec_b)? == .Full
+    assert !can_read(rec_b, rec_a) // long cannot narrow to int
+    assert mutual_read(rec_a, rec_a)? == .Full
+
+    // Recursive record datum evolution
+    let list_a: Value = .Record([
+        ("v", .Int(1i32)),
+        ("next", .Union(1u32, .Record([("v", .Int(2i32)), ("next", .Union(0u32, .Null))]))),
+    ])
+    let list_wire: Vec<u8> = encode(rec_a, list_a)?
+    let list_b: Value = decode_with_resolution(rec_a, rec_b, list_wire.view_of())?
+    assert list_b == .Record([
+        ("v", .Long(1i64)),
+        ("tag", .String("def")),
+        ("next", .Union(1u32, .Record([("v", .Long(2i64)), ("tag", .String("def")), ("next", .Union(0u32, .Null))]))),
+    ])
+
+    // Decimal logicalType precision/scale compatibility & Fixed alias/size resolution
+    let d1: SchemaSet = SchemaSet.parse("{\"type\": \"bytes\", \"logicalType\": \"decimal\", \"precision\": 10, \"scale\": 2}")?
+    let d2: SchemaSet = SchemaSet.parse("{\"type\": \"bytes\", \"logicalType\": \"decimal\", \"precision\": 10, \"scale\": 3}")?
+    assert check_compatibility(d1, d1)? == .Full
+    assert !can_read(d1, d2)
+
+    let fx_w: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"v1.Hash\", \"size\": 4}")?
+    let fx_r_ok: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"v2.Digest\", \"aliases\": [\"v1.Hash\"], \"size\": 4}")?
+    let fx_r_bad_sz: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"v2.Digest\", \"aliases\": [\"v1.Hash\"], \"size\": 8}")?
+    let fx_wire: Vec<u8> = encode(fx_w, .Fixed([1u8, 2u8, 3u8, 4u8]))?
+    assert decode_with_resolution(fx_w, fx_r_ok, fx_wire.view_of())? == .Fixed([1u8, 2u8, 3u8, 4u8])
+    assert !can_read(fx_w, fx_r_bad_sz)
+}
+
+// ---------------------------------------------------------------------------
+// Object Container File (OCF) Tests
+// ---------------------------------------------------------------------------
+
+test "OCF multi-block write and read with custom metadata, sync marker, and schema evolution" {
+    let w_schema: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Event",
+      "fields": [
+        {"name": "id", "type": "int"},
+        {"name": "msg", "type": "string"}
+      ]
+    }
+    """)?
+    let marker: [u8; 16] = [
+        0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8,
+        0x98u8, 0xA9u8, 0xBAu8, 0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8,
+    ]
+    // Small block size (24 bytes) forces multiple data blocks!
+    let writer: OcfWriter = OcfWriter.with_block_size(w_schema.clone(), marker, 24u64)
+    writer.add_metadata("app.producer", std.bytes.of_str("blood-avro"))?
+    // Reserved `avro.` prefix rejected
+    assert (try writer.add_metadata("avro.custom", [1u8])) is .Err(.InvalidHeader { .. })
+
+    let expected: Vec<Value> = Vec.new<Value>()
+    for i in 0u64..15u64 {
+        let rec: Value = .Record([("id", .Int(i.to_i32())), ("msg", .String("event-payload-${i}"))])
+        writer.append(rec)?
+        expected.push(move rec)
+    }
+    // Cannot add metadata after header written
+    assert (try writer.add_metadata("late", [1u8])) is .Err(.InvalidHeader { .. })
+
+    let ocf_bytes: Vec<u8> = writer.finish()
+    assert ocf_bytes[0u64] == 'O' && ocf_bytes[1u64] == 'b' && ocf_bytes[2u64] == 'j' && ocf_bytes[3u64] == 1u8
+
+    let reader: OcfReader = OcfReader.from_bytes(ocf_bytes.view_of())?
+    assert reader.codec() == "null"
+    assert reader.sync_marker() == marker
+    assert reader.writer_schema().canonical_form() == w_schema.canonical_form()
+    assert reader.get_metadata("app.producer") == .Some(std.bytes.of_str("blood-avro"))
+    let read_vals: Vec<Value> = reader.read_all()?
+    assert reader.blocks_read() >= 3u64
+    assert read_vals == expected
+
+    // Read the exact same OCF bytes using an evolved reader schema!
+    let r_schema: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Event",
+      "fields": [
+        {"name": "id", "type": "long"},
+        {"name": "severity", "type": "string", "default": "INFO"}
+      ]
+    }
+    """)?
+    let evolved_reader: OcfReader = OcfReader.with_reader_schema(ocf_bytes.view_of(), r_schema)?
+    let evolved_vals: Vec<Value> = evolved_reader.read_all()?
+    assert evolved_vals.len() == 15u64
+    assert evolved_vals[0u64] == .Record([("id", .Long(0i64)), ("severity", .String("INFO"))])
+    assert evolved_vals[14u64] == .Record([("id", .Long(14i64)), ("severity", .String("INFO"))])
+
+    // Corrupt the last byte (inside the final sync marker) -> must fail SyncMarkerMismatch!
+    let corrupted: Vec<u8> = ocf_bytes.clone()
+    let last_idx: u64 = corrupted.len() - 1u64
+    corrupted[last_idx] = corrupted[last_idx] ^ 0xFFu8
+    let bad_reader: OcfReader = OcfReader.from_bytes(corrupted.view_of())?
+    assert (try bad_reader.read_all()) is .Err(.SyncMarkerMismatch)
+}
+
+test "OCF empty file, zero-width null schema, and zero-width count DoS rejection" {
+    let marker: [u8; 16] = [0xAAu8; 16]
+    // Empty OCF (0 records)
+    let s_int: SchemaSet = SchemaSet.parse("\"int\"")?
+    let w_empty: OcfWriter = OcfWriter.new(s_int, marker)
+    let empty_bytes: Vec<u8> = w_empty.finish()
+    let r_empty: OcfReader = OcfReader.from_bytes(empty_bytes.view_of())?
+    assert r_empty.read_all()?.len() == 0u64
+
+    // Zero-width "null" schema with 5 records
+    let s_null: SchemaSet = SchemaSet.parse("\"null\"")?
+    let w_null: OcfWriter = OcfWriter.new(s_null, marker)
+    for _ in 0u64..5u64 {
+        w_null.append(.Null)?
+    }
+    let null_bytes: Vec<u8> = w_null.finish()
+    let r_null: OcfReader = OcfReader.from_bytes(null_bytes.view_of())?
+    let null_vals: Vec<Value> = r_null.read_all()?
+    assert null_vals.len() == 5u64
+    for i in 0u64..5u64 {
+        assert null_vals[i] == .Null
+    }
+
+    // Crafted OCF declaring 1,000,000 zero-width null objects in 0 payload bytes -> rejected by budget!
+    let bomb: Vec<u8> = OcfWriter.new(SchemaSet.parse("\"null\"")?, marker).finish()
+    write_varint_i64(mut bomb, 1000000i64) // object count
+    write_varint_i64(mut bomb, 0i64)       // 0 payload bytes
+    bomb.push_bytes(marker)
+    let tight: DecodeOptions = DecodeOptions { max_depth: 64u64, max_allocation_bytes: 1024u64 }
+    let r_bomb: OcfReader = OcfReader.from_bytes_with_options(bomb.view_of(), .None, tight)?
+    assert (try r_bomb.read_all()) is .Err(.MaxAllocationExceeded { .. })
+}
+
+/// Pure test `CompressionCodec` layer demonstrating pluggable block compression (`x-xor`).
+priv layer XorTestCodec: CompressionCodec {
+    fn codec_name() -> str { "x-xor" }
+    fn compress(data: [u8]) -> Vec<u8> fails { AvroError } {
+        let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        for i in 0u64..data.len() {
+            out.push(data[i] ^ 0x5Au8)
+        }
+        out
+    }
+    fn decompress(data: [u8], max_bytes: u64) -> Vec<u8> fails { AvroError } {
+        if data.len() > max_bytes {
+            fail AvroError.MaxAllocationExceeded { desired: data.len(), max_bytes }
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        for i in 0u64..data.len() {
+            out.push(data[i] ^ 0x5Au8)
+        }
+        out
+    }
+}
+
+test "OCF pluggable service CompressionCodec (NullCodec and custom XorTestCodec)" {
+    let schema: SchemaSet = SchemaSet.parse("\"string\"")?
+    let marker: [u8; 16] = [0x33u8; 16]
+
+    // Built-in NullCodec layer works seamlessly
+    provide { NullCodec } {
+        let w: OcfWriter = OcfWriter.new(schema.clone(), marker)
+        w.append_with_codec(.String("alpha"))?
+        w.append_with_codec(.String("beta"))?
+        let raw: Vec<u8> = w.finish_with_codec()?
+        let r: OcfReader = OcfReader.from_bytes_with_codec(raw.view_of(), .None, DecodeOptions.default())?
+        assert r.codec() == "null"
+        assert r.read_all_with_codec()? == [.String("alpha"), .String("beta")]
+    }
+
+    // Custom XorTestCodec layer compresses blocks under codec name "x-xor"
+    let xor_bytes: Vec<u8> = provide { XorTestCodec } {
+        let w: OcfWriter = OcfWriter.with_block_size(schema.clone(), marker, 12u64)
+        w.append_with_codec(.String("first-compressed"))?
+        w.append_with_codec(.String("second-compressed"))?
+        w.append_with_codec(.String("third-compressed"))?
+        w.finish_with_codec()?
+    }
+
+    // Default null-only reader rejects "x-xor" with UnsupportedCodec
+    assert (try OcfReader.from_bytes(xor_bytes.view_of())) is .Err(.UnsupportedCodec { .. })
+
+    // Reading with matching XorTestCodec layer decompresses all blocks cleanly
+    provide { XorTestCodec } {
+        let r: OcfReader = OcfReader.from_bytes_with_codec(xor_bytes.view_of(), .None, DecodeOptions.default())?
+        assert r.codec() == "x-xor"
+        let vals: Vec<Value> = r.read_all_with_codec()?
+        assert r.blocks_read() == 3u64
+        assert vals == [.String("first-compressed"), .String("second-compressed"), .String("third-compressed")]
+    }
+}

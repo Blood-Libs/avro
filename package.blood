@@ -1,0 +1,10 @@
+/// Pure Blood Apache Avro 1.11 implementation: Arena-based Schema Parser & Validator,
+/// Parsing Canonical Form, Rabin 64-bit Fingerprint, Single-Object Encoding,
+/// Binary & JSON Datum Codecs, Schema Resolution / Evolution, and Object Container Files (OCF).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "avro"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

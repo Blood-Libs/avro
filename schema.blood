@@ -1,0 +1,1569 @@
+/// Apache Avro 1.11 flat-arena Schema representation, JSON Schema Parser, Validator,
+/// Parsing Canonical Form (PCF), and full JSON Schema serializer.
+namespace avro
+
+/// Record field sort order per the Apache Avro 1.11 specification.
+@derive(Copy, Eq, Show)
+pub enum FieldOrder {
+    Ascending,
+    Descending,
+    Ignore,
+}
+
+/// Apache Avro 1.11 logical type annotation attached to a schema node.
+@derive(Copy, Eq, Show)
+pub enum LogicalType {
+    None,
+    Decimal { pub precision: u32, pub scale: u32 },
+    Uuid,
+    Date,
+    TimeMillis,
+    TimeMicros,
+    TimestampMillis,
+    TimestampMicros,
+    LocalTimestampMillis,
+    LocalTimestampMicros,
+    Duration,
+}
+
+/// A single field within an Avro `record` schema.
+@derive(Eq, Show)
+pub struct RecordField {
+    pub name: str,
+    pub schema_id: u32,
+    pub doc: Option<str>,
+    pub default_json: Option<std.json.Value>,
+    pub order: FieldOrder,
+    pub aliases: Vec<str>,
+}
+
+/// Metadata and fields for an Avro `record` schema.
+@derive(Eq, Show)
+pub struct RecordSchema {
+    pub fullname: str,
+    pub name: str,
+    pub ns: Option<str>,
+    pub doc: Option<str>,
+    pub aliases: Vec<str>,
+    pub fields: Vec<RecordField>,
+}
+
+/// Metadata and symbols for an Avro `enum` schema.
+@derive(Eq, Show)
+pub struct EnumSchema {
+    pub fullname: str,
+    pub name: str,
+    pub ns: Option<str>,
+    pub doc: Option<str>,
+    pub aliases: Vec<str>,
+    pub symbols: Vec<str>,
+    pub default_symbol: Option<str>,
+}
+
+/// Metadata and byte size for an Avro `fixed` schema.
+@derive(Eq, Show)
+pub struct FixedSchema {
+    pub fullname: str,
+    pub name: str,
+    pub ns: Option<str>,
+    pub doc: Option<str>,
+    pub aliases: Vec<str>,
+    pub size: u32,
+    pub logical_type: LogicalType,
+}
+
+/// A single node stored inside the flat `SchemaSet` arena.
+///
+/// Recursive references (such as `Node { value: long, next: ["null", "Node"] }`) resolve
+/// directly to their target `u32` arena index without heap indirection or tree cloning.
+@derive(Eq, Show)
+pub enum SchemaNode {
+    Null,
+    Boolean,
+    Int { pub logical_type: LogicalType },
+    Long { pub logical_type: LogicalType },
+    Float,
+    Double,
+    Bytes { pub logical_type: LogicalType },
+    String { pub logical_type: LogicalType },
+    Record(RecordSchema),
+    Enum(EnumSchema),
+    Array { pub items: u32 },
+    Map { pub values: u32 },
+    Union { pub variants: Vec<u32> },
+    Fixed(FixedSchema),
+}
+
+/// Flat-arena representation of a parsed and validated Apache Avro 1.11 schema graph.
+pub struct SchemaSet {
+    /// Flat node arena indexed by `u32` schema IDs.
+    pub nodes: Vec<SchemaNode>,
+    /// Arena index of the root schema node.
+    pub root: u32,
+    /// Map from fully qualified named type (`record`, `enum`, `fixed`) to its arena index.
+    pub names: std.SecureMap<str, u32>,
+}
+
+impl std.Eq for SchemaSet {
+    fn eq(a: Self, b: Self) -> bool {
+        a.root == b.root && a.nodes == b.nodes
+    }
+}
+
+impl std.Show for SchemaSet {
+    fn show(s: Self, mut out: str) {
+        out.push(s.to_json_schema())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SchemaNode & SchemaSet accessors
+// ---------------------------------------------------------------------------
+
+/// Returns the Avro JSON type identifier of a `SchemaNode` (the fullname for named types,
+/// or the primitive/complex keyword for unnamed types).
+pub fn SchemaNode.json_type_name(node: SchemaNode) -> str {
+    match node {
+        .Null => "null",
+        .Boolean => "boolean",
+        .Int { .. } => "int",
+        .Long { .. } => "long",
+        .Float => "float",
+        .Double => "double",
+        .Bytes { .. } => "bytes",
+        .String { .. } => "string",
+        .Record(rs) => rs.fullname.clone(),
+        .Enum(es) => es.fullname.clone(),
+        .Array { .. } => "array",
+        .Map { .. } => "map",
+        .Union { .. } => "union",
+        .Fixed(fs) => fs.fullname.clone(),
+    }
+}
+
+/// Borrows the fullname of a named `SchemaNode` (`record`, `enum`, or `fixed`), or `.None`.
+pub fn SchemaNode.fullname(node: SchemaNode) -> Option<view str> {
+    match node {
+        .Record(rs) => .Some(rs.fullname),
+        .Enum(es) => .Some(es.fullname),
+        .Fixed(fs) => .Some(fs.fullname),
+        _ => .None,
+    }
+}
+
+/// Returns the logical type annotation of `node` (`LogicalType.None` if none).
+pub fn SchemaNode.logical_type(node: SchemaNode) -> LogicalType {
+    match node {
+        .Int { logical_type } => logical_type,
+        .Long { logical_type } => logical_type,
+        .Bytes { logical_type } => logical_type,
+        .String { logical_type } => logical_type,
+        .Fixed(fs) => fs.logical_type,
+        _ => .None,
+    }
+}
+
+/// Borrows the root `SchemaNode` of `s`.
+@inline
+pub fn SchemaSet.root_node(s: SchemaSet) -> view SchemaNode {
+    s.nodes[s.root.to_u64()]
+}
+
+/// Borrows the `SchemaNode` at arena index `id`.
+@inline
+pub fn SchemaSet.node(s: SchemaSet, id: u32) -> view SchemaNode {
+    s.nodes[id.to_u64()]
+}
+
+/// Looks up a named type (`record`, `enum`, or `fixed`) by its fullname.
+pub fn SchemaSet.lookup_name(s: SchemaSet, fullname: str) -> Option<u32> {
+    s.names.get_cloned_str(fullname)
+}
+
+/// Returns the number of nodes in the flat schema arena.
+@inline
+pub fn SchemaSet.node_count(s: SchemaSet) -> u64 {
+    s.nodes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Avro 1.11 Name & Namespace Validation
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_avro_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+@inline
+priv fn is_avro_ident_cont(b: u8) -> bool {
+    is_avro_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Returns `true` iff `s` matches `^[A-Za-z_][A-Za-z0-9_]*$`.
+pub fn is_valid_avro_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || !is_avro_ident_start(b[0u64]) {
+        return false
+    }
+    for i in 1u64..b.len() {
+        if !is_avro_ident_cont(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `ns` is empty (null namespace) or a dot-separated sequence of valid Avro identifiers.
+pub fn is_valid_avro_namespace(ns: str) -> bool {
+    let b: [u8] = ns
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return true
+    }
+    let seg_start: bool = true
+    for i in 0u64..n {
+        let ch: u8 = b[i]
+        if ch == '.' {
+            if seg_start {
+                return false
+            }
+            seg_start = true
+        } else if seg_start {
+            if !is_avro_ident_start(ch) {
+                return false
+            }
+            seg_start = false
+        } else if !is_avro_ident_cont(ch) {
+            return false
+        }
+    }
+    !seg_start
+}
+
+/// Returns `true` if `s` is one of the 8 reserved Avro primitive type names.
+priv fn is_primitive_name(s: str) -> bool {
+    s == "null"
+        || s == "boolean"
+        || s == "int"
+        || s == "long"
+        || s == "float"
+        || s == "double"
+        || s == "bytes"
+        || s == "string"
+}
+
+/// Finds the byte index of the last `.` in `s`, or `.None` if none.
+priv fn find_last_dot(s: str) -> Option<u64> {
+    let b: [u8] = s
+    let found: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == '.' {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Resolves an Avro name (`raw_name`) against an optional explicit `"namespace"` property and
+/// an `enclosing_ns` per the Avro 1.11 Names specification.
+/// Returns `(fullname, simple_name, resolved_namespace)`.
+priv fn resolve_avro_name(
+    raw_name: str,
+    explicit_ns: Option<str>,
+    enclosing_ns: Option<str>,
+    forbid_primitive: bool,
+) -> (str, str, Option<str>) fails { AvroError } {
+    if raw_name.len() == 0u64 {
+        fail AvroError.InvalidName { name: raw_name.clone() }
+    }
+    match find_last_dot(raw_name) {
+        .Some(dot) => {
+            if dot == 0u64 {
+                // Leading dot (e.g. ".Foo") specifies the null namespace.
+                let simple: str = raw_name[1u64..raw_name.len()].clone()
+                if !is_valid_avro_ident(simple) {
+                    fail AvroError.InvalidName { name: raw_name.clone() }
+                }
+                if forbid_primitive && is_primitive_name(simple) {
+                    fail AvroError.InvalidName { name: raw_name.clone() }
+                }
+                (simple.clone(), simple, .None)
+            } else {
+                let ns_part: str = raw_name[0u64..dot].clone()
+                let simple: str = raw_name[(dot + 1u64)..raw_name.len()].clone()
+                if !is_valid_avro_namespace(ns_part) || !is_valid_avro_ident(simple) {
+                    fail AvroError.InvalidName { name: raw_name.clone() }
+                }
+                if forbid_primitive && is_primitive_name(simple) {
+                    fail AvroError.InvalidName { name: raw_name.clone() }
+                }
+                (raw_name.clone(), simple, .Some(ns_part))
+            }
+        },
+        .None => {
+            if !is_valid_avro_ident(raw_name) {
+                fail AvroError.InvalidName { name: raw_name.clone() }
+            }
+            if forbid_primitive && is_primitive_name(raw_name) {
+                fail AvroError.InvalidName { name: raw_name.clone() }
+            }
+            match explicit_ns {
+                .Some(ns) => {
+                    if !is_valid_avro_namespace(ns) {
+                        fail AvroError.InvalidNamespace { ns: ns.clone() }
+                    }
+                    if ns.len() == 0u64 {
+                        // Explicit `"namespace": ""` selects the null namespace.
+                        (raw_name.clone(), raw_name.clone(), .None)
+                    } else {
+                        ("${ns}.${raw_name}", raw_name.clone(), .Some(ns.clone()))
+                    }
+                },
+                .None => {
+                    match enclosing_ns {
+                        .Some(ns) => {
+                            if ns.len() == 0u64 {
+                                (raw_name.clone(), raw_name.clone(), .None)
+                            } else {
+                                ("${ns}.${raw_name}", raw_name.clone(), .Some(ns.clone()))
+                            }
+                        },
+                        .None => (raw_name.clone(), raw_name.clone(), .None),
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Object Field Extraction Helpers
+// ---------------------------------------------------------------------------
+
+/// Looks up key `k` in a JSON object's parallel `(keys, values)` buffers (last match wins per RFC 8259).
+priv fn obj_find(keys: buf<str>, values: buf<std.json.Value>, k: str) -> Option<view std.json.Value> {
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    let found: Option<u64> = .None
+    for i in 0u64..n {
+        if keys.get(i) == k {
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(i) => .Some(values.get(i)),
+        .None => .None,
+    }
+}
+
+/// Extracts an optional string attribute from a JSON object, failing if present with a non-string value.
+priv fn obj_opt_str(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    k: str,
+    allow_null: bool,
+) -> Option<str> fails { AvroError } {
+    match obj_find(keys, values, k) {
+        .None => .None,
+        .Some(v) => {
+            match v {
+                .Str { value } => .Some(value.clone()),
+                .Null if allow_null => .None,
+                _ => fail AvroError.InvalidSchema {
+                    message: "attribute '${k}' must be a string",
+                },
+            }
+        },
+    }
+}
+
+/// Extracts a required string attribute from a JSON object.
+priv fn obj_req_str(keys: buf<str>, values: buf<std.json.Value>, k: str) -> str fails { AvroError } {
+    match obj_find(keys, values, k) {
+        .None => fail AvroError.InvalidSchema {
+            message: "missing required attribute '${k}'",
+        },
+        .Some(v) => {
+            match v {
+                .Str { value } => value.clone(),
+                _ => fail AvroError.InvalidSchema {
+                    message: "attribute '${k}' must be a string",
+                },
+            }
+        },
+    }
+}
+
+/// Parses an optional JSON integer (`u32`) attribute (returns `.None` if absent or non-integer/negative).
+priv fn json_value_to_u32_opt(v: std.json.Value) -> Option<u32> {
+    match v {
+        .Number { value } => {
+            try {
+                .Some(std.num.parse_u32(value.text)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Extracts optional `"aliases"` string array from a JSON object.
+priv fn obj_opt_aliases(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+) -> Vec<str> fails { AvroError } {
+    match obj_find(keys, values, "aliases") {
+        .None => [],
+        .Some(v) => {
+            match v {
+                .List { items } => {
+                    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+                    for i in 0u64..items.len() {
+                        match items.get(i) {
+                            .Str { value } => out.push(value.clone()),
+                            _ => fail AvroError.InvalidSchema {
+                                message: "entries in 'aliases' must be strings",
+                            },
+                        }
+                    }
+                    out
+                },
+                _ => fail AvroError.InvalidSchema {
+                    message: "'aliases' must be an array of strings",
+                },
+            }
+        },
+    }
+}
+
+/// Qualifies named-type aliases against the owning type's namespace per the Avro 1.11 specification.
+priv fn qualify_type_aliases(raw_aliases: Vec<str>, ns: Option<str>) -> Vec<str> fails { AvroError } {
+    let out: Vec<str> = Vec.with_capacity<str>(raw_aliases.len())
+    for i in 0u64..raw_aliases.len() {
+        let resolved: (str, str, Option<str>) = resolve_avro_name(raw_aliases[i], .None, ns, false)?
+        out.push(resolved.0)
+    }
+    out
+}
+
+/// Extracts optional record field `"order"` attribute (`"ascending"`, `"descending"`, `"ignore"`).
+priv fn obj_field_order(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+) -> FieldOrder fails { AvroError } {
+    match obj_opt_str(keys, values, "order", false)? {
+        .None => .Ascending,
+        .Some(s) => {
+            if s == "ascending" {
+                .Ascending
+            } else if s == "descending" {
+                .Descending
+            } else if s == "ignore" {
+                .Ignore
+            } else {
+                fail AvroError.InvalidSchema {
+                    message: "invalid field order '${s}' (expected 'ascending', 'descending', or 'ignore')",
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flat-Arena Schema Parser
+// ---------------------------------------------------------------------------
+
+priv struct SchemaParser {
+    priv nodes: Vec<SchemaNode>,
+    priv names: std.SecureMap<str, u32>,
+    priv alias_names: std.SecureMap<str, u32>,
+    priv pending: std.SecureMap<str, std.json.Value>,
+    priv max_depth: u64,
+}
+
+priv fn new_schema_parser(max_depth: u64) -> SchemaParser {
+    SchemaParser {
+        nodes: Vec.with_capacity<SchemaNode>(16u64),
+        names: std.SecureMap.with_key<str, u32>(avro_sip_key()),
+        alias_names: std.SecureMap.with_key<str, u32>(avro_sip_key()),
+        pending: std.SecureMap.with_key<str, std.json.Value>(avro_sip_key()),
+        max_depth,
+    }
+}
+
+priv fn parser_alloc_node(mut p: SchemaParser, move node: SchemaNode) -> u32 {
+    let id: u32 = p.nodes.len().to_u32()
+    p.nodes.push(move node)
+    id
+}
+
+/// Parses an Apache Avro 1.11 JSON schema string into a validated flat-arena `SchemaSet`.
+pub fn SchemaSet.parse(json_str: str) -> SchemaSet fails { AvroError } {
+    SchemaSet.parse_with_depth(json_str, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parses an Apache Avro 1.11 JSON schema from UTF-8 bytes into a `SchemaSet`.
+pub fn SchemaSet.parse_bytes(bytes: [u8]) -> SchemaSet fails { AvroError } {
+    let text: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { at } => fail AvroError.InvalidUtf8 { at },
+    }
+    SchemaSet.parse_with_depth(text, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parses an Apache Avro 1.11 JSON schema string with a custom recursion depth limit.
+pub fn SchemaSet.parse_with_depth(json_str: str, max_depth: u64) -> SchemaSet fails { AvroError } {
+    let jv: std.json.Value = try {
+        std.json.decode_value_bytes(json_str, max_depth)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail AvroError.JsonSyntax { at, expected },
+    }
+    let p: SchemaParser = new_schema_parser(max_depth)
+    let root: u32 = parse_schema_value(mut p, jv, .None, 0u64)?
+    SchemaSet {
+        nodes: move p.nodes,
+        root,
+        names: move p.names,
+    }
+}
+
+/// Parses a list of potentially cross-referencing Avro JSON schemas in any dependency order,
+/// returning one self-contained `SchemaSet` per input schema in the original input order.
+pub fn SchemaSet.parse_list(json_strs: [str]) -> Vec<SchemaSet> fails { AvroError } {
+    let p: SchemaParser = new_schema_parser(DEFAULT_MAX_DEPTH)
+    let parsed_jvs: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(json_strs.len())
+    let top_names: Vec<Option<str>> = Vec.with_capacity<Option<str>>(json_strs.len())
+
+    // Pass 1: parse all JSON inputs and index top-level named definitions for forward lookups.
+    for i in 0u64..json_strs.len() {
+        let jv: std.json.Value = try {
+            std.json.decode_value_bytes(json_strs[i], DEFAULT_MAX_DEPTH)?
+        } catch {
+            std.json.Bad { at, expected, .. } => fail AvroError.JsonSyntax { at, expected },
+        }
+        let top_name: Option<str> = extract_top_level_named_fullname(jv)?
+        match top_name {
+            .Some(ref_name) => {
+                if p.pending.contains_str(ref_name) {
+                    fail AvroError.DuplicateName { name: ref_name.clone() }
+                }
+                p.pending.insert(ref_name.clone(), jv.clone())
+                top_names.push(.Some(ref_name))
+            },
+            .None => top_names.push(.None),
+        }
+        parsed_jvs.push(move jv)
+    }
+
+    // Pass 2: parse every input schema into the shared arena (resolving forward refs on demand).
+    let roots: Vec<u32> = Vec.with_capacity<u32>(parsed_jvs.len())
+    for i in 0u64..parsed_jvs.len() {
+        match top_names[i] {
+            .Some(fn_name) => {
+                match p.names.get_cloned_str(fn_name) {
+                    .Some(existing_id) => roots.push(existing_id),
+                    .None => {
+                        let _ = p.pending.remove(fn_name)
+                        let id: u32 = parse_schema_value(mut p, parsed_jvs[i], .None, 0u64)?
+                        roots.push(id)
+                    },
+                }
+            },
+            .None => {
+                let id: u32 = parse_schema_value(mut p, parsed_jvs[i], .None, 0u64)?
+                roots.push(id)
+            },
+        }
+    }
+
+    let out: Vec<SchemaSet> = Vec.with_capacity<SchemaSet>(roots.len())
+    for i in 0u64..roots.len() {
+        out.push(SchemaSet {
+            nodes: p.nodes.clone(),
+            root: roots[i],
+            names: p.names.clone(),
+        })
+    }
+    out
+}
+
+/// Inspects a top-level JSON schema value and returns its fullname if it defines a named type.
+priv fn extract_top_level_named_fullname(jv: std.json.Value) -> Option<str> fails { AvroError } {
+    match jv {
+        .Object { keys, values } => {
+            let typ_opt: Option<str> = match obj_find(keys, values, "type") {
+                .Some(tv) => {
+                    match tv {
+                        .Str { value } => .Some(value.clone()),
+                        _ => .None,
+                    }
+                },
+                .None => .None,
+            }
+            match typ_opt {
+                .Some(t) if t == "record" || t == "enum" || t == "fixed" => {
+                    let raw_name: str = obj_req_str(keys, values, "name")?
+                    let explicit_ns: Option<str> = obj_opt_str(keys, values, "namespace", true)?
+                    let resolved: (str, str, Option<str>) = resolve_avro_name(raw_name, explicit_ns, .None, true)?
+                    .Some(resolved.0)
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Parses any JSON value representing an Avro schema (primitive/ref string, union array, or type object).
+priv fn parse_schema_value(
+    mut p: SchemaParser,
+    jv: std.json.Value,
+    enclosing_ns: Option<str>,
+    depth: u64,
+) -> u32 fails { AvroError } {
+    if depth > p.max_depth {
+        fail AvroError.MaxDepthExceeded { max_depth: p.max_depth }
+    }
+    match jv {
+        .Str { value } => parse_schema_str_ref(mut p, value, enclosing_ns, depth)?,
+        .List { items } => parse_union_schema(mut p, items, enclosing_ns, depth)?,
+        .Object { keys, values } => parse_object_schema(mut p, keys, values, enclosing_ns, depth)?,
+        _ => fail AvroError.InvalidSchema {
+            message: "Avro schema must be a JSON string, object, or array",
+        },
+    }
+}
+
+/// Parses a string schema: either a built-in primitive or a named type reference.
+priv fn parse_schema_str_ref(
+    mut p: SchemaParser,
+    name: str,
+    enclosing_ns: Option<str>,
+    depth: u64,
+) -> u32 fails { AvroError } {
+    if name == "null" { return parser_alloc_node(mut p, .Null) }
+    if name == "boolean" { return parser_alloc_node(mut p, .Boolean) }
+    if name == "int" { return parser_alloc_node(mut p, .Int { logical_type: .None }) }
+    if name == "long" { return parser_alloc_node(mut p, .Long { logical_type: .None }) }
+    if name == "float" { return parser_alloc_node(mut p, .Float) }
+    if name == "double" { return parser_alloc_node(mut p, .Double) }
+    if name == "bytes" { return parser_alloc_node(mut p, .Bytes { logical_type: .None }) }
+    if name == "string" { return parser_alloc_node(mut p, .String { logical_type: .None }) }
+
+    if name == "record" || name == "enum" || name == "fixed" || name == "array" || name == "map" {
+        fail AvroError.InvalidSchema {
+            message: "complex type '${name}' must be defined as a JSON object",
+        }
+    }
+
+    let resolved: (str, str, Option<str>) = resolve_avro_name(name, .None, enclosing_ns, false)?
+    let fullname: str = resolved.0
+
+    match p.names.get_cloned_str(fullname) {
+        .Some(id) => return id,
+        .None => {},
+    }
+    match p.alias_names.get_cloned_str(fullname) {
+        .Some(id) => return id,
+        .None => {},
+    }
+    // Check pending cross-schema forward definitions (from `parse_list`).
+    match p.pending.remove(fullname) {
+        .Some(pending_jv) => {
+            return parse_schema_value(mut p, pending_jv, .None, depth + 1u64)?
+        },
+        .None => {},
+    }
+    fail AvroError.UnknownType { name: fullname }
+}
+
+/// Applies an optional `logicalType` annotation to a parsed underlying arena node per Avro 1.11.
+/// Invalid or unknown logical types are ignored, keeping the underlying Avro type.
+priv fn apply_logical_type(
+    mut p: SchemaParser,
+    node_id: u32,
+    logical_type_name: str,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+) {
+    let idx: u64 = node_id.to_u64()
+    if logical_type_name == "decimal" {
+        let prec_opt: Option<u32> = match obj_find(keys, values, "precision") {
+            .Some(v) => json_value_to_u32_opt(v),
+            .None => .None,
+        }
+        let prec: u32 = match prec_opt {
+            .Some(pv) if pv > 0u32 => pv,
+            _ => return,
+        }
+        let scale: u32 = match obj_find(keys, values, "scale") {
+            .None => 0u32,
+            .Some(v) => {
+                match json_value_to_u32_opt(v) {
+                    .Some(sv) => sv,
+                    .None => return,
+                }
+            },
+        }
+        if scale > prec {
+            return
+        }
+        let lt: LogicalType = .Decimal { precision: prec, scale }
+        match p.nodes[idx] {
+            .Bytes { .. } => {
+                p.nodes[idx] = .Bytes { logical_type: lt }
+            },
+            .Fixed(fs) => {
+                if prec <= decimal_max_precision_for_fixed(fs.size) {
+                    let updated: FixedSchema = FixedSchema {
+                        fullname: fs.fullname.clone(),
+                        name: fs.name.clone(),
+                        ns: fs.ns.clone(),
+                        doc: fs.doc.clone(),
+                        aliases: fs.aliases.clone(),
+                        size: fs.size,
+                        logical_type: lt,
+                    }
+                    p.nodes[idx] = .Fixed(move updated)
+                }
+            },
+            _ => {},
+        }
+        return
+    }
+    if logical_type_name == "uuid" {
+        match p.nodes[idx] {
+            .String { .. } => {
+                p.nodes[idx] = .String { logical_type: .Uuid }
+            },
+            .Bytes { .. } => {
+                p.nodes[idx] = .Bytes { logical_type: .Uuid }
+            },
+            .Fixed(fs) if fs.size == 16u32 => {
+                let updated: FixedSchema = FixedSchema {
+                    fullname: fs.fullname.clone(),
+                    name: fs.name.clone(),
+                    ns: fs.ns.clone(),
+                    doc: fs.doc.clone(),
+                    aliases: fs.aliases.clone(),
+                    size: fs.size,
+                    logical_type: .Uuid,
+                }
+                p.nodes[idx] = .Fixed(move updated)
+            },
+            _ => {},
+        }
+        return
+    }
+    if logical_type_name == "date" {
+        if p.nodes[idx] is .Int { .. } {
+            p.nodes[idx] = .Int { logical_type: .Date }
+        }
+        return
+    }
+    if logical_type_name == "time-millis" {
+        if p.nodes[idx] is .Int { .. } {
+            p.nodes[idx] = .Int { logical_type: .TimeMillis }
+        }
+        return
+    }
+    if logical_type_name == "time-micros" {
+        if p.nodes[idx] is .Long { .. } {
+            p.nodes[idx] = .Long { logical_type: .TimeMicros }
+        }
+        return
+    }
+    if logical_type_name == "timestamp-millis" {
+        if p.nodes[idx] is .Long { .. } {
+            p.nodes[idx] = .Long { logical_type: .TimestampMillis }
+        }
+        return
+    }
+    if logical_type_name == "timestamp-micros" {
+        if p.nodes[idx] is .Long { .. } {
+            p.nodes[idx] = .Long { logical_type: .TimestampMicros }
+        }
+        return
+    }
+    if logical_type_name == "local-timestamp-millis" {
+        if p.nodes[idx] is .Long { .. } {
+            p.nodes[idx] = .Long { logical_type: .LocalTimestampMillis }
+        }
+        return
+    }
+    if logical_type_name == "local-timestamp-micros" {
+        if p.nodes[idx] is .Long { .. } {
+            p.nodes[idx] = .Long { logical_type: .LocalTimestampMicros }
+        }
+        return
+    }
+    if logical_type_name == "duration" {
+        match p.nodes[idx] {
+            .Fixed(fs) if fs.size == 12u32 => {
+                let updated: FixedSchema = FixedSchema {
+                    fullname: fs.fullname.clone(),
+                    name: fs.name.clone(),
+                    ns: fs.ns.clone(),
+                    doc: fs.doc.clone(),
+                    aliases: fs.aliases.clone(),
+                    size: fs.size,
+                    logical_type: .Duration,
+                }
+                p.nodes[idx] = .Fixed(move updated)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Parses a JSON object schema (primitive wrapper, record, enum, array, map, fixed, or nested type).
+priv fn parse_object_schema(
+    mut p: SchemaParser,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    enclosing_ns: Option<str>,
+    depth: u64,
+) -> u32 fails { AvroError } {
+    // Validate logicalType attribute type if present (must be a string per Avro spec).
+    let logical_opt: Option<str> = obj_opt_str(keys, values, "logicalType", false)?
+
+    let type_val: view std.json.Value = match obj_find(keys, values, "type") {
+        .Some(v) => v,
+        .None => fail AvroError.InvalidSchema {
+            message: "JSON schema object is missing required 'type' field",
+        },
+    }
+
+    let node_id: u32 = match type_val {
+        .Str { value } => {
+            let tname: str = value.clone()
+            if tname == "record" {
+                parse_record_schema(mut p, keys, values, enclosing_ns, depth)?
+            } else if tname == "enum" {
+                parse_enum_schema(mut p, keys, values, enclosing_ns)?
+            } else if tname == "array" {
+                parse_array_schema(mut p, keys, values, enclosing_ns, depth)?
+            } else if tname == "map" {
+                parse_map_schema(mut p, keys, values, enclosing_ns, depth)?
+            } else if tname == "fixed" {
+                parse_fixed_schema(mut p, keys, values, enclosing_ns)?
+            } else {
+                parse_schema_str_ref(mut p, tname, enclosing_ns, depth)?
+            }
+        },
+        .Object { .. } | .List { .. } => {
+            parse_schema_value(mut p, type_val.clone(), enclosing_ns, depth + 1u64)?
+        },
+        _ => fail AvroError.InvalidSchema {
+            message: "'type' attribute must be a string, object, or union array",
+        },
+    }
+
+    match logical_opt {
+        .Some(lt_name) => apply_logical_type(mut p, node_id, lt_name, keys, values),
+        .None => {},
+    }
+    node_id
+}
+
+/// Parses an Avro `record` schema, reserving its arena slot up front so self-recursive
+/// and mutually recursive fields resolve directly to its `u32` ID.
+priv fn parse_record_schema(
+    mut p: SchemaParser,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    enclosing_ns: Option<str>,
+    depth: u64,
+) -> u32 fails { AvroError } {
+    let raw_name: str = obj_req_str(keys, values, "name")?
+    let explicit_ns: Option<str> = obj_opt_str(keys, values, "namespace", true)?
+    let resolved: (str, str, Option<str>) = resolve_avro_name(raw_name, explicit_ns, enclosing_ns, true)?
+    let fullname: str = resolved.0
+    let simple_name: str = resolved.1
+    let ns: Option<str> = resolved.2
+
+    if p.names.contains_str(fullname) {
+        fail AvroError.DuplicateName { name: fullname }
+    }
+
+    let doc: Option<str> = obj_opt_str(keys, values, "doc", true)?
+    let raw_aliases: Vec<str> = obj_opt_aliases(keys, values)?
+    let aliases: Vec<str> = qualify_type_aliases(raw_aliases, ns)?
+
+    // Reserve the arena slot with a Record placeholder carrying the exact fullname BEFORE
+    // parsing fields so recursive references see a Record with this fullname (and never collide
+    // with primitive types during union validation).
+    let slot_id: u32 = parser_alloc_node(mut p, .Record(RecordSchema {
+        fullname: fullname.clone(),
+        name: simple_name.clone(),
+        ns: ns.clone(),
+        doc: doc.clone(),
+        aliases: aliases.clone(),
+        fields: [],
+    }))
+    p.names.insert(fullname.clone(), slot_id)
+    for ai in 0u64..aliases.len() {
+        if !p.alias_names.contains_str(aliases[ai]) {
+            p.alias_names.insert(aliases[ai].clone(), slot_id)
+        }
+    }
+
+    let fields_val: view std.json.Value = match obj_find(keys, values, "fields") {
+        .Some(v) => v,
+        .None => fail AvroError.InvalidSchema {
+            message: "record '${fullname}' is missing required 'fields' array",
+        },
+    }
+
+    let fields: Vec<RecordField> = match fields_val {
+        .List { items } => {
+            let out: Vec<RecordField> = Vec.with_capacity<RecordField>(items.len())
+            let seen_fields: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(avro_sip_key())
+            for i in 0u64..items.len() {
+                match items.get(i) {
+                    .Object { keys: fkeys, values: fvals } => {
+                        let fname: str = obj_req_str(fkeys, fvals, "name")?
+                        if !is_valid_avro_ident(fname) {
+                            fail AvroError.InvalidName { name: fname }
+                        }
+                        if seen_fields.contains_str(fname) {
+                            fail AvroError.InvalidSchema {
+                                message: "duplicate field '${fname}' in record '${fullname}'",
+                            }
+                        }
+                        seen_fields.insert(fname.clone(), true)
+
+                        let ftype_val: view std.json.Value = match obj_find(fkeys, fvals, "type") {
+                            .Some(tv) => tv,
+                            .None => fail AvroError.InvalidSchema {
+                                message: "field '${fname}' in record '${fullname}' is missing 'type'",
+                            },
+                        }
+                        let fschema_id: u32 = parse_schema_value(mut p, ftype_val.clone(), ns, depth + 1u64)?
+                        let fdoc: Option<str> = obj_opt_str(fkeys, fvals, "doc", true)?
+                        let forder: FieldOrder = obj_field_order(fkeys, fvals)?
+                        let faliases: Vec<str> = obj_opt_aliases(fkeys, fvals)?
+                        for fai in 0u64..faliases.len() {
+                            if !is_valid_avro_ident(faliases[fai]) {
+                                fail AvroError.InvalidName { name: faliases[fai].clone() }
+                            }
+                        }
+                        let fdefault: Option<std.json.Value> = match obj_find(fkeys, fvals, "default") {
+                            .Some(dv) => .Some(dv.to_owned()),
+                            .None => .None,
+                        }
+                        out.push(RecordField {
+                            name: fname,
+                            schema_id: fschema_id,
+                            doc: fdoc,
+                            default_json: fdefault,
+                            order: forder,
+                            aliases: faliases,
+                        })
+                    },
+                    _ => fail AvroError.InvalidSchema {
+                        message: "each entry in record '${fullname}' 'fields' must be a JSON object",
+                    },
+                }
+            }
+            out
+        },
+        _ => fail AvroError.InvalidSchema {
+            message: "record '${fullname}' 'fields' must be a JSON array",
+        },
+    }
+
+    // Commit the completed record into its reserved arena slot BEFORE validating defaults
+    // so defaults referencing this record see all parsed fields.
+    p.nodes[slot_id.to_u64()] = .Record(RecordSchema {
+        fullname: fullname.clone(),
+        name: simple_name,
+        ns,
+        doc,
+        aliases,
+        fields: move fields,
+    })
+
+    // Validate all declared default values against their field schemas.
+    validate_record_defaults(p.nodes, slot_id, p.max_depth)?
+    slot_id
+}
+
+/// Validates every `default_json` declared on a parsed record's fields.
+priv fn validate_record_defaults(nodes: Vec<SchemaNode>, rec_id: u32, max_depth: u64) fails { AvroError } {
+    match nodes[rec_id.to_u64()] {
+        .Record(rs) => {
+            for fi in 0u64..rs.fields.len() {
+                let rf: view RecordField = rs.fields[fi]
+                match rf.default_json {
+                    .Some(djv) => {
+                        let _ = try {
+                            json_value_to_avro_nodes(nodes, rf.schema_id, djv, true, 0u64, max_depth)?
+                        } catch {
+                            e => fail AvroError.InvalidDefault {
+                                field: rf.name.clone(),
+                                message: e.format(),
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Parses an Avro `enum` schema.
+priv fn parse_enum_schema(
+    mut p: SchemaParser,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    enclosing_ns: Option<str>,
+) -> u32 fails { AvroError } {
+    let raw_name: str = obj_req_str(keys, values, "name")?
+    let explicit_ns: Option<str> = obj_opt_str(keys, values, "namespace", true)?
+    let resolved: (str, str, Option<str>) = resolve_avro_name(raw_name, explicit_ns, enclosing_ns, true)?
+    let fullname: str = resolved.0
+    let simple_name: str = resolved.1
+    let ns: Option<str> = resolved.2
+
+    if p.names.contains_str(fullname) {
+        fail AvroError.DuplicateName { name: fullname }
+    }
+
+    let doc: Option<str> = obj_opt_str(keys, values, "doc", true)?
+    let raw_aliases: Vec<str> = obj_opt_aliases(keys, values)?
+    let aliases: Vec<str> = qualify_type_aliases(raw_aliases, ns)?
+
+    let symbols_val: view std.json.Value = match obj_find(keys, values, "symbols") {
+        .Some(v) => v,
+        .None => fail AvroError.InvalidEnum {
+            message: "enum '${fullname}' is missing required 'symbols' array",
+        },
+    }
+
+    let symbols: Vec<str> = match symbols_val {
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            let seen_syms: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(avro_sip_key())
+            for i in 0u64..items.len() {
+                match items.get(i) {
+                    .Str { value } => {
+                        if !is_valid_avro_ident(value) {
+                            fail AvroError.InvalidName { name: value.clone() }
+                        }
+                        if seen_syms.contains_str(value) {
+                            fail AvroError.InvalidEnum {
+                                message: "duplicate symbol '${value}' in enum '${fullname}'",
+                            }
+                        }
+                        seen_syms.insert(value.clone(), true)
+                        out.push(value.clone())
+                    },
+                    _ => fail AvroError.InvalidEnum {
+                        message: "enum '${fullname}' symbols must be strings",
+                    },
+                }
+            }
+            out
+        },
+        _ => fail AvroError.InvalidEnum {
+            message: "enum '${fullname}' 'symbols' must be a JSON array",
+        },
+    }
+
+    let default_symbol: Option<str> = match obj_find(keys, values, "default") {
+        .None => .None,
+        .Some(dv) => {
+            match dv {
+                .Str { value } => {
+                    if !symbols.contains(value) {
+                        fail AvroError.InvalidEnum {
+                            message: "enum '${fullname}' default '${value}' is not in symbols",
+                        }
+                    }
+                    .Some(value.clone())
+                },
+                _ => fail AvroError.InvalidEnum {
+                    message: "enum '${fullname}' default must be a string symbol",
+                },
+            }
+        },
+    }
+
+    let id: u32 = parser_alloc_node(mut p, .Enum(EnumSchema {
+        fullname: fullname.clone(),
+        name: simple_name,
+        ns,
+        doc,
+        aliases: aliases.clone(),
+        symbols: move symbols,
+        default_symbol,
+    }))
+    p.names.insert(fullname, id)
+    for ai in 0u64..aliases.len() {
+        if !p.alias_names.contains_str(aliases[ai]) {
+            p.alias_names.insert(aliases[ai].clone(), id)
+        }
+    }
+    id
+}
+
+/// Parses an Avro `fixed` schema.
+priv fn parse_fixed_schema(
+    mut p: SchemaParser,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    enclosing_ns: Option<str>,
+) -> u32 fails { AvroError } {
+    let raw_name: str = obj_req_str(keys, values, "name")?
+    let explicit_ns: Option<str> = obj_opt_str(keys, values, "namespace", true)?
+    let resolved: (str, str, Option<str>) = resolve_avro_name(raw_name, explicit_ns, enclosing_ns, true)?
+    let fullname: str = resolved.0
+    let simple_name: str = resolved.1
+    let ns: Option<str> = resolved.2
+
+    if p.names.contains_str(fullname) {
+        fail AvroError.DuplicateName { name: fullname }
+    }
+
+    let size: u32 = match obj_find(keys, values, "size") {
+        .None => fail AvroError.InvalidFixed {
+            message: "fixed '${fullname}' is missing required 'size' integer",
+        },
+        .Some(sv) => {
+            match json_value_to_u32_opt(sv) {
+                .Some(n) => n,
+                .None => fail AvroError.InvalidFixed {
+                    message: "fixed '${fullname}' 'size' must be a non-negative 32-bit integer",
+                },
+            }
+        },
+    }
+
+    let doc: Option<str> = obj_opt_str(keys, values, "doc", true)?
+    let raw_aliases: Vec<str> = obj_opt_aliases(keys, values)?
+    let aliases: Vec<str> = qualify_type_aliases(raw_aliases, ns)?
+
+    let id: u32 = parser_alloc_node(mut p, .Fixed(FixedSchema {
+        fullname: fullname.clone(),
+        name: simple_name,
+        ns,
+        doc,
+        aliases: aliases.clone(),
+        size,
+        logical_type: .None,
+    }))
+    p.names.insert(fullname, id)
+    for ai in 0u64..aliases.len() {
+        if !p.alias_names.contains_str(aliases[ai]) {
+            p.alias_names.insert(aliases[ai].clone(), id)
+        }
+    }
+    id
+}
+
+/// Parses an Avro `array` schema.
+priv fn parse_array_schema(
+    mut p: SchemaParser,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    enclosing_ns: Option<str>,
+    depth: u64,
+) -> u32 fails { AvroError } {
+    let items_val: view std.json.Value = match obj_find(keys, values, "items") {
+        .Some(v) => v,
+        .None => fail AvroError.InvalidSchema {
+            message: "array schema is missing required 'items' attribute",
+        },
+    }
+    let items_id: u32 = parse_schema_value(mut p, items_val.clone(), enclosing_ns, depth + 1u64)?
+    parser_alloc_node(mut p, .Array { items: items_id })
+}
+
+/// Parses an Avro `map` schema.
+priv fn parse_map_schema(
+    mut p: SchemaParser,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    enclosing_ns: Option<str>,
+    depth: u64,
+) -> u32 fails { AvroError } {
+    let values_val: view std.json.Value = match obj_find(keys, values, "values") {
+        .Some(v) => v,
+        .None => fail AvroError.InvalidSchema {
+            message: "map schema is missing required 'values' attribute",
+        },
+    }
+    let values_id: u32 = parse_schema_value(mut p, values_val.clone(), enclosing_ns, depth + 1u64)?
+    parser_alloc_node(mut p, .Map { values: values_id })
+}
+
+/// Returns the bitmask index (`0..=9`) for unnamed Avro types in union duplicate checks, or `.None`
+/// for named types (which are deduplicated by fullname) and nested unions.
+priv fn unnamed_union_bit(node: SchemaNode) -> Option<u32> {
+    match node {
+        .Null => .Some(0u32),
+        .Boolean => .Some(1u32),
+        .Int { .. } => .Some(2u32),
+        .Long { .. } => .Some(3u32),
+        .Float => .Some(4u32),
+        .Double => .Some(5u32),
+        .Bytes { .. } => .Some(6u32),
+        .String { .. } => .Some(7u32),
+        .Array { .. } => .Some(8u32),
+        .Map { .. } => .Some(9u32),
+        .Record(_) | .Enum(_) | .Fixed(_) | .Union { .. } => .None,
+    }
+}
+
+/// Parses and validates an Avro `union` schema (forbids empty unions, nested unions,
+/// duplicate unnamed types, and duplicate named fullnames).
+priv fn parse_union_schema(
+    mut p: SchemaParser,
+    items: buf<std.json.Value>,
+    enclosing_ns: Option<str>,
+    depth: u64,
+) -> u32 fails { AvroError } {
+    if items.len() == 0u64 {
+        fail AvroError.InvalidUnion {
+            message: "union schema must contain at least one branch",
+        }
+    }
+    let variants: Vec<u32> = Vec.with_capacity<u32>(items.len())
+    let seen_unnamed_mask: u32 = 0u32
+    let seen_named: Vec<str> = Vec.new<str>()
+
+    for i in 0u64..items.len() {
+        let vid: u32 = parse_schema_value(mut p, items.get(i).clone(), enclosing_ns, depth + 1u64)?
+        let vnode: view SchemaNode = p.nodes[vid.to_u64()]
+        if vnode is .Union { .. } {
+            fail AvroError.InvalidUnion {
+                message: "unions may not immediately contain other unions",
+            }
+        }
+        match unnamed_union_bit(vnode) {
+            .Some(bit) => {
+                let flag: u32 = 1u32 << bit
+                if (seen_unnamed_mask & flag) != 0u32 {
+                    fail AvroError.InvalidUnion {
+                        message: "duplicate '${vnode.json_type_name()}' branch in union",
+                    }
+                }
+                seen_unnamed_mask = seen_unnamed_mask | flag
+            },
+            .None => {
+                match vnode.fullname() {
+                    .Some(fn_name) => {
+                        if seen_named.contains(fn_name) {
+                            fail AvroError.InvalidUnion {
+                                message: "duplicate named type '${fn_name}' in union",
+                            }
+                        }
+                        seen_named.push(fn_name.to_owned())
+                    },
+                    .None => {},
+                }
+            },
+        }
+        variants.push(vid)
+    }
+
+    parser_alloc_node(mut p, .Union { variants: move variants })
+}
+
+// ---------------------------------------------------------------------------
+// Parsing Canonical Form (PCF — Avro 1.11 Spec)
+// ---------------------------------------------------------------------------
+
+/// Converts `schema` into its exact Apache Avro 1.11 Parsing Canonical Form (PCF):
+/// `[PRIMITIVES]`, `[FULLNAMES]`, `[STRIP]`, `[ORDER]`, `[STRINGS]`, `[INTEGERS]`,
+/// `[WHITESPACE]`, and named-type deduplication on recursive/repeated references.
+pub fn SchemaSet.canonical_form(s: SchemaSet) -> str {
+    let seen: Vec<bool> = Vec.filled<bool>(s.nodes.len(), false)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    write_pcf_node(s, s.root, mut seen, mut out)
+    out.into_str() ?? ""
+}
+
+/// Convenience free function returning the Parsing Canonical Form of `schema`.
+@inline
+pub fn canonical_form(schema: SchemaSet) -> str {
+    schema.canonical_form()
+}
+
+/// Writes the Parsing Canonical Form of arena node `node_id` directly into `out`.
+priv fn write_pcf_node(
+    s: SchemaSet,
+    node_id: u32,
+    mut seen: Vec<bool>,
+    mut out: std.bytes.Bytes,
+) {
+    let idx: u64 = node_id.to_u64()
+    match s.nodes[idx] {
+        .Null => out.push_str("\"null\""),
+        .Boolean => out.push_str("\"boolean\""),
+        .Int { .. } => out.push_str("\"int\""),
+        .Long { .. } => out.push_str("\"long\""),
+        .Float => out.push_str("\"float\""),
+        .Double => out.push_str("\"double\""),
+        .Bytes { .. } => out.push_str("\"bytes\""),
+        .String { .. } => out.push_str("\"string\""),
+        .Record(rs) => {
+            if seen[idx] {
+                std.json.push_str(mut out, rs.fullname)
+                return
+            }
+            seen[idx] = true
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, rs.fullname)
+            out.push_str(",\"type\":\"record\",\"fields\":[")
+            for fi in 0u64..rs.fields.len() {
+                if fi > 0u64 {
+                    out.push_byte(',')
+                }
+                let rf: view RecordField = rs.fields[fi]
+                out.push_str("{\"name\":")
+                std.json.push_str(mut out, rf.name)
+                out.push_str(",\"type\":")
+                write_pcf_node(s, rf.schema_id, mut seen, mut out)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        },
+        .Enum(es) => {
+            if seen[idx] {
+                std.json.push_str(mut out, es.fullname)
+                return
+            }
+            seen[idx] = true
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, es.fullname)
+            out.push_str(",\"type\":\"enum\",\"symbols\":[")
+            for si in 0u64..es.symbols.len() {
+                if si > 0u64 {
+                    out.push_byte(',')
+                }
+                std.json.push_str(mut out, es.symbols[si])
+            }
+            out.push_str("]}")
+        },
+        .Fixed(fs) => {
+            if seen[idx] {
+                std.json.push_str(mut out, fs.fullname)
+                return
+            }
+            seen[idx] = true
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, fs.fullname)
+            out.push_str(",\"type\":\"fixed\",\"size\":")
+            out.push_u64(fs.size.to_u64())
+            out.push_byte('}')
+        },
+        .Array { items } => {
+            out.push_str("{\"type\":\"array\",\"items\":")
+            write_pcf_node(s, items, mut seen, mut out)
+            out.push_byte('}')
+        },
+        .Map { values } => {
+            out.push_str("{\"type\":\"map\",\"values\":")
+            write_pcf_node(s, values, mut seen, mut out)
+            out.push_byte('}')
+        },
+        .Union { variants } => {
+            out.push_byte('[')
+            for vi in 0u64..variants.len() {
+                if vi > 0u64 {
+                    out.push_byte(',')
+                }
+                write_pcf_node(s, variants[vi], mut seen, mut out)
+            }
+            out.push_byte(']')
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full Avro JSON Schema Serializer (preserves doc, aliases, defaults, logicalType)
+// ---------------------------------------------------------------------------
+
+/// Serializes `schema` as a full self-contained Avro 1.11 JSON schema string, preserving
+/// `doc`, `aliases`, `default`, `order`, and `logicalType` attributes (used for OCF headers).
+pub fn SchemaSet.to_json_schema(s: SchemaSet) -> str {
+    let seen: Vec<bool> = Vec.filled<bool>(s.nodes.len(), false)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    write_full_schema_node(s, s.root, mut seen, mut out)
+    out.into_str() ?? ""
+}
+
+priv fn write_logical_type_fields(mut out: std.bytes.Bytes, lt: LogicalType) {
+    match lt {
+        .None => {},
+        .Decimal { precision, scale } => {
+            out.push_str(",\"logicalType\":\"decimal\",\"precision\":")
+            out.push_u64(precision.to_u64())
+            if scale != 0u32 {
+                out.push_str(",\"scale\":")
+                out.push_u64(scale.to_u64())
+            }
+        },
+        .Uuid => out.push_str(",\"logicalType\":\"uuid\""),
+        .Date => out.push_str(",\"logicalType\":\"date\""),
+        .TimeMillis => out.push_str(",\"logicalType\":\"time-millis\""),
+        .TimeMicros => out.push_str(",\"logicalType\":\"time-micros\""),
+        .TimestampMillis => out.push_str(",\"logicalType\":\"timestamp-millis\""),
+        .TimestampMicros => out.push_str(",\"logicalType\":\"timestamp-micros\""),
+        .LocalTimestampMillis => out.push_str(",\"logicalType\":\"local-timestamp-millis\""),
+        .LocalTimestampMicros => out.push_str(",\"logicalType\":\"local-timestamp-micros\""),
+        .Duration => out.push_str(",\"logicalType\":\"duration\""),
+    }
+}
+
+priv fn write_primitive_with_logical(mut out: std.bytes.Bytes, base: str, lt: LogicalType) {
+    if lt is .None {
+        std.json.push_str(mut out, base)
+    } else {
+        out.push_str("{\"type\":")
+        std.json.push_str(mut out, base)
+        write_logical_type_fields(mut out, lt)
+        out.push_byte('}')
+    }
+}
+
+priv fn write_opt_doc_and_aliases(mut out: std.bytes.Bytes, doc: Option<str>, aliases: Vec<str>) {
+    match doc {
+        .Some(d) => {
+            out.push_str(",\"doc\":")
+            std.json.push_str(mut out, d)
+        },
+        .None => {},
+    }
+    if aliases.len() > 0u64 {
+        out.push_str(",\"aliases\":[")
+        for i in 0u64..aliases.len() {
+            if i > 0u64 {
+                out.push_byte(',')
+            }
+            std.json.push_str(mut out, aliases[i])
+        }
+        out.push_byte(']')
+    }
+}
+
+priv fn write_full_schema_node(
+    s: SchemaSet,
+    node_id: u32,
+    mut seen: Vec<bool>,
+    mut out: std.bytes.Bytes,
+) {
+    let idx: u64 = node_id.to_u64()
+    match s.nodes[idx] {
+        .Null => out.push_str("\"null\""),
+        .Boolean => out.push_str("\"boolean\""),
+        .Int { logical_type } => write_primitive_with_logical(mut out, "int", logical_type),
+        .Long { logical_type } => write_primitive_with_logical(mut out, "long", logical_type),
+        .Float => out.push_str("\"float\""),
+        .Double => out.push_str("\"double\""),
+        .Bytes { logical_type } => write_primitive_with_logical(mut out, "bytes", logical_type),
+        .String { logical_type } => write_primitive_with_logical(mut out, "string", logical_type),
+        .Record(rs) => {
+            if seen[idx] {
+                std.json.push_str(mut out, rs.fullname)
+                return
+            }
+            seen[idx] = true
+            out.push_str("{\"type\":\"record\",\"name\":")
+            std.json.push_str(mut out, rs.fullname)
+            write_opt_doc_and_aliases(mut out, rs.doc, rs.aliases)
+            out.push_str(",\"fields\":[")
+            for fi in 0u64..rs.fields.len() {
+                if fi > 0u64 {
+                    out.push_byte(',')
+                }
+                let rf: view RecordField = rs.fields[fi]
+                out.push_str("{\"name\":")
+                std.json.push_str(mut out, rf.name)
+                out.push_str(",\"type\":")
+                write_full_schema_node(s, rf.schema_id, mut seen, mut out)
+                write_opt_doc_and_aliases(mut out, rf.doc, rf.aliases)
+                match rf.order {
+                    .Ascending => {},
+                    .Descending => out.push_str(",\"order\":\"descending\""),
+                    .Ignore => out.push_str(",\"order\":\"ignore\""),
+                }
+                match rf.default_json {
+                    .Some(djv) => {
+                        out.push_str(",\"default\":")
+                        out.push_str(djv.encode())
+                    },
+                    .None => {},
+                }
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        },
+        .Enum(es) => {
+            if seen[idx] {
+                std.json.push_str(mut out, es.fullname)
+                return
+            }
+            seen[idx] = true
+            out.push_str("{\"type\":\"enum\",\"name\":")
+            std.json.push_str(mut out, es.fullname)
+            write_opt_doc_and_aliases(mut out, es.doc, es.aliases)
+            out.push_str(",\"symbols\":[")
+            for si in 0u64..es.symbols.len() {
+                if si > 0u64 {
+                    out.push_byte(',')
+                }
+                std.json.push_str(mut out, es.symbols[si])
+            }
+            out.push_byte(']')
+            match es.default_symbol {
+                .Some(ds) => {
+                    out.push_str(",\"default\":")
+                    std.json.push_str(mut out, ds)
+                },
+                .None => {},
+            }
+            out.push_byte('}')
+        },
+        .Fixed(fs) => {
+            if seen[idx] {
+                std.json.push_str(mut out, fs.fullname)
+                return
+            }
+            seen[idx] = true
+            out.push_str("{\"type\":\"fixed\",\"name\":")
+            std.json.push_str(mut out, fs.fullname)
+            write_opt_doc_and_aliases(mut out, fs.doc, fs.aliases)
+            out.push_str(",\"size\":")
+            out.push_u64(fs.size.to_u64())
+            write_logical_type_fields(mut out, fs.logical_type)
+            out.push_byte('}')
+        },
+        .Array { items } => {
+            out.push_str("{\"type\":\"array\",\"items\":")
+            write_full_schema_node(s, items, mut seen, mut out)
+            out.push_byte('}')
+        },
+        .Map { values } => {
+            out.push_str("{\"type\":\"map\",\"values\":")
+            write_full_schema_node(s, values, mut seen, mut out)
+            out.push_byte('}')
+        },
+        .Union { variants } => {
+            out.push_byte('[')
+            for vi in 0u64..variants.len() {
+                if vi > 0u64 {
+                    out.push_byte(',')
+                }
+                write_full_schema_node(s, variants[vi], mut seen, mut out)
+            }
+            out.push_byte(']')
+        },
+    }
+}

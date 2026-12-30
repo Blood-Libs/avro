@@ -1,0 +1,131 @@
+/// Error types, safety limits, and configuration options for Apache Avro 1.11 operations.
+namespace avro
+
+/// Default maximum recursion depth when parsing schemas, validating values, or decoding datums.
+pub const DEFAULT_MAX_DEPTH: u64 = 128u64
+
+/// Default cumulative byte allocation budget per decoded datum or OCF block (64 MiB).
+pub const DEFAULT_MAX_ALLOCATION_BYTES: u64 = 67108864u64
+
+/// Configurable safety limits for Avro binary/JSON decoding, schema resolution, and OCF reading.
+@derive(Copy, Eq, Show)
+pub struct DecodeOptions {
+    /// Maximum allowed nesting depth for records, arrays, maps, and unions (default: 128).
+    pub max_depth: u64 = 128u64,
+    /// Maximum cumulative bytes that may be allocated for a single datum or OCF block (default: 64 MiB).
+    pub max_allocation_bytes: u64 = 67108864u64,
+}
+
+/// Returns default Avro decoding options (`max_depth = 128`, `max_allocation_bytes = 64 MiB`).
+pub fn DecodeOptions.default() -> DecodeOptions {
+    DecodeOptions {}
+}
+
+/// Errors produced by Avro schema parsing, validation, binary/JSON encoding & decoding,
+/// schema resolution, Rabin single-object framing, and Object Container File (OCF) I/O.
+@derive(Eq, Show)
+pub enum AvroError {
+    /// Underlying RFC 8259 JSON syntax error while parsing a schema or JSON datum.
+    JsonSyntax { pub at: u64, pub expected: str },
+    /// Malformed or non-compliant Avro schema structure.
+    InvalidSchema { pub message: str },
+    /// Invalid Avro identifier (record/enum/fixed name, field name, or enum symbol).
+    InvalidName { pub name: str },
+    /// Invalid Avro dotted namespace.
+    InvalidNamespace { pub ns: str },
+    /// Duplicate named schema definition (same fullname defined twice in one schema set).
+    DuplicateName { pub name: str },
+    /// Reference to an undefined named schema.
+    UnknownType { pub name: str },
+    /// Invalid Avro union (empty, nested union, or duplicate branch type/name).
+    InvalidUnion { pub message: str },
+    /// Invalid Avro enum definition (missing/duplicate symbols or invalid default symbol).
+    InvalidEnum { pub message: str },
+    /// Invalid Avro fixed definition (missing or negative/invalid size).
+    InvalidFixed { pub message: str },
+    /// Invalid default value on a record field.
+    InvalidDefault { pub field: str, pub message: str },
+    /// Runtime value does not conform to its Avro schema.
+    ValidationError { pub message: str },
+    /// Input byte slice ended before a complete value, header, or block could be read.
+    UnexpectedEof { pub at: u64 },
+    /// Extra unread bytes remained after decoding a complete top-level datum.
+    TrailingBytes { pub expected: u64, pub actual: u64 },
+    /// Malformed or overflowing LEB128 varint (exceeds 10 bytes or 64-bit unsigned range).
+    InvalidVarint { pub at: u64 },
+    /// Integer value overflowed its target signed/unsigned range.
+    IntegerOverflow { pub message: str },
+    /// Avro boolean byte was neither `0x00` nor `0x01`.
+    InvalidBoolean { pub byte: u8, pub at: u64 },
+    /// Byte sequence declared as an Avro UTF-8 string was not valid UTF-8.
+    InvalidUtf8 { pub at: u64 },
+    /// Enum symbol index or union branch index was negative or out of bounds.
+    InvalidIndex { pub kind: str, pub index: i64, pub max: u64 },
+    /// Negative byte length or block byte size where a non-negative length is required.
+    NegativeLength { pub len: i64, pub at: u64 },
+    /// Nesting depth exceeded `max_depth`.
+    MaxDepthExceeded { pub max_depth: u64 },
+    /// Cumulative allocation budget exceeded `max_allocation_bytes`.
+    MaxAllocationExceeded { pub desired: u64, pub max_bytes: u64 },
+    /// Writer and reader schemas are incompatible or a datum cannot be resolved.
+    ResolutionError { pub message: str },
+    /// JSON datum does not match the Avro JSON encoding specification for the target schema.
+    InvalidJsonDatum { pub message: str },
+    /// Missing or invalid OCF / Single-Object header field.
+    InvalidHeader { pub message: str },
+    /// Unexpected file or message magic bytes (`Obj\x01` or `0xC3 0x01`).
+    InvalidMagic { pub message: str },
+    /// Single-Object Encoding 64-bit Rabin fingerprint did not match the expected schema.
+    FingerprintMismatch { pub expected: u64, pub actual: u64 },
+    /// OCF data block trailing 16-byte sync marker did not match the file header marker.
+    SyncMarkerMismatch,
+    /// OCF specifies a compression codec not supported by the active decoder.
+    UnsupportedCodec { pub codec: str },
+    /// Compression or decompression failure reported by a `CompressionCodec` provider.
+    CodecError { pub codec: str, pub message: str },
+}
+
+/// Formats an `AvroError` as a human-readable diagnostic message.
+pub fn AvroError.format(e: AvroError) -> str {
+    match e {
+        .JsonSyntax { at, expected } => "JSON syntax error at byte ${at}: expected ${expected}",
+        .InvalidSchema { message } => "invalid Avro schema: ${message}",
+        .InvalidName { name } => "invalid Avro name '${name}'",
+        .InvalidNamespace { ns } => "invalid Avro namespace '${ns}'",
+        .DuplicateName { name } => "duplicate Avro named type '${name}'",
+        .UnknownType { name } => "unknown Avro type '${name}'",
+        .InvalidUnion { message } => "invalid Avro union: ${message}",
+        .InvalidEnum { message } => "invalid Avro enum: ${message}",
+        .InvalidFixed { message } => "invalid Avro fixed type: ${message}",
+        .InvalidDefault { field, message } => "invalid default for field '${field}': ${message}",
+        .ValidationError { message } => "Avro validation error: ${message}",
+        .UnexpectedEof { at } => "unexpected end of Avro input at byte ${at}",
+        .TrailingBytes { expected, actual } => "trailing bytes after Avro datum (consumed ${expected}, total ${actual})",
+        .InvalidVarint { at } => "invalid or overflowing Avro varint at byte ${at}",
+        .IntegerOverflow { message } => "Avro integer overflow: ${message}",
+        .InvalidBoolean { byte, at } => "invalid Avro boolean byte ${byte} at byte ${at} (expected 0 or 1)",
+        .InvalidUtf8 { at } => "invalid UTF-8 in Avro string at byte ${at}",
+        .InvalidIndex { kind, index, max } => "invalid Avro ${kind} index ${index} (len ${max})",
+        .NegativeLength { len, at } => "negative Avro length ${len} at byte ${at}",
+        .MaxDepthExceeded { max_depth } => "Avro recursion depth exceeded limit ${max_depth}",
+        .MaxAllocationExceeded { desired, max_bytes } => "Avro allocation request ${desired} exceeds limit ${max_bytes}",
+        .ResolutionError { message } => "Avro schema resolution error: ${message}",
+        .InvalidJsonDatum { message } => "invalid Avro JSON datum: ${message}",
+        .InvalidHeader { message } => "invalid Avro header: ${message}",
+        .InvalidMagic { message } => "invalid Avro magic bytes: ${message}",
+        .FingerprintMismatch { expected, actual } => "Avro Rabin fingerprint mismatch (expected ${expected}, found ${actual})",
+        .SyncMarkerMismatch => "Avro OCF block sync marker mismatch",
+        .UnsupportedCodec { codec } => "unsupported Avro OCF compression codec '${codec}'",
+        .CodecError { codec, message } => "Avro codec '${codec}' error: ${message}",
+    }
+}
+
+/// Deterministic SipHash-1-3 key for pure HashDoS-resistant `std.SecureMap` tables (`caps: []`).
+priv fn avro_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x41u8, 0x76u8, 0x72u8, 0x6fu8,
+        0x31u8, 0x2eu8, 0x31u8, 0x31u8,
+        0xc1u8, 0x5du8, 0x21u8, 0x3au8,
+        0xa4u8, 0xd7u8, 0xa7u8, 0x95u8,
+    ])
+}

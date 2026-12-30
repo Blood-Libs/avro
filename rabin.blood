@@ -1,0 +1,243 @@
+/// Apache Avro 1.11 64-bit Rabin Fingerprint (precomputed 256-entry LUT) and
+/// Single-Object Encoding (`0xC3 0x01` + 8-byte little-endian fingerprint + datum).
+namespace avro
+
+/// Initial Rabin fingerprint seed (`CRC-64-AVRO`, polynomial `0xc15d213aa4d7a795`,
+/// signed `-4513414715797952619`).
+pub const RABIN_EMPTY: u64 = 0xc15d213aa4d7a795u64
+
+/// First magic byte of Avro Single-Object Encoding (`0xC3`).
+pub const SINGLE_OBJECT_MAGIC_0: u8 = 0xC3u8
+
+/// Second magic byte (version 1) of Avro Single-Object Encoding (`0x01`).
+pub const SINGLE_OBJECT_MAGIC_1: u8 = 0x01u8
+
+/// Byte length of the Single-Object Encoding header (`2` magic bytes + `8` fingerprint bytes).
+pub const SINGLE_OBJECT_HEADER_LEN: u64 = 10u64
+
+/// Precomputed 256-entry 64-bit Rabin fingerprint lookup table for polynomial `0xc15d213aa4d7a795`.
+priv const RABIN_FP_TABLE: [u64; 256] = [
+    0x0000000000000000u64, 0x2cf1cba6b75351fau64, 0x59e3974d6ea6a3f4u64, 0x75125cebd9f5f20eu64,
+    0xb3c72e9add4d47e8u64, 0x9f36e53c6a1e1612u64, 0xea24b9d7b3ebe41cu64, 0xc6d5727104b8b5e6u64,
+    0xe5341f40f335c0fbu64, 0xc9c5d4e644669101u64, 0xbcd7880d9d93630fu64, 0x902643ab2ac032f5u64,
+    0x56f331da2e788713u64, 0x7a02fa7c992bd6e9u64, 0x0f10a69740de24e7u64, 0x23e16d31f78d751du64,
+    0x48d27cf4afc4ceddu64, 0x6423b75218979f27u64, 0x1131ebb9c1626d29u64, 0x3dc0201f76313cd3u64,
+    0xfb15526e72898935u64, 0xd7e499c8c5dad8cfu64, 0xa2f6c5231c2f2ac1u64, 0x8e070e85ab7c7b3bu64,
+    0xade663b45cf10e26u64, 0x8117a812eba25fdcu64, 0xf405f4f93257add2u64, 0xd8f43f5f8504fc28u64,
+    0x1e214d2e81bc49ceu64, 0x32d0868836ef1834u64, 0x47c2da63ef1aea3au64, 0x6b3311c55849bbc0u64,
+    0x91a4f9e95f899dbau64, 0xbd55324fe8dacc40u64, 0xc8476ea4312f3e4eu64, 0xe4b6a502867c6fb4u64,
+    0x2263d77382c4da52u64, 0x0e921cd535978ba8u64, 0x7b80403eec6279a6u64, 0x57718b985b31285cu64,
+    0x7490e6a9acbc5d41u64, 0x58612d0f1bef0cbbu64, 0x2d7371e4c21afeb5u64, 0x0182ba427549af4fu64,
+    0xc757c83371f11aa9u64, 0xeba60395c6a24b53u64, 0x9eb45f7e1f57b95du64, 0xb24594d8a804e8a7u64,
+    0xd976851df04d5367u64, 0xf5874ebb471e029du64, 0x809512509eebf093u64, 0xac64d9f629b8a169u64,
+    0x6ab1ab872d00148fu64, 0x464060219a534575u64, 0x33523cca43a6b77bu64, 0x1fa3f76cf4f5e681u64,
+    0x3c429a5d0378939cu64, 0x10b351fbb42bc266u64, 0x65a10d106dde3068u64, 0x4950c6b6da8d6192u64,
+    0x8f85b4c7de35d474u64, 0xa3747f616966858eu64, 0xd666238ab0937780u64, 0xfa97e82c07c0267au64,
+    0xa1f3b1a7f6bc745fu64, 0x8d027a0141ef25a5u64, 0xf81026ea981ad7abu64, 0xd4e1ed4c2f498651u64,
+    0x12349f3d2bf133b7u64, 0x3ec5549b9ca2624du64, 0x4bd7087045579043u64, 0x6726c3d6f204c1b9u64,
+    0x44c7aee70589b4a4u64, 0x68366541b2dae55eu64, 0x1d2439aa6b2f1750u64, 0x31d5f20cdc7c46aau64,
+    0xf700807dd8c4f34cu64, 0xdbf14bdb6f97a2b6u64, 0xaee31730b66250b8u64, 0x8212dc9601310142u64,
+    0xe921cd535978ba82u64, 0xc5d006f5ee2beb78u64, 0xb0c25a1e37de1976u64, 0x9c3391b8808d488cu64,
+    0x5ae6e3c98435fd6au64, 0x7617286f3366ac90u64, 0x03057484ea935e9eu64, 0x2ff4bf225dc00f64u64,
+    0x0c15d213aa4d7a79u64, 0x20e419b51d1e2b83u64, 0x55f6455ec4ebd98du64, 0x79078ef873b88877u64,
+    0xbfd2fc8977003d91u64, 0x9323372fc0536c6bu64, 0xe6316bc419a69e65u64, 0xcac0a062aef5cf9fu64,
+    0x3057484ea935e9e5u64, 0x1ca683e81e66b81fu64, 0x69b4df03c7934a11u64, 0x454514a570c01bebu64,
+    0x839066d47478ae0du64, 0xaf61ad72c32bfff7u64, 0xda73f1991ade0df9u64, 0xf6823a3fad8d5c03u64,
+    0xd563570e5a00291eu64, 0xf9929ca8ed5378e4u64, 0x8c80c04334a68aeau64, 0xa0710be583f5db10u64,
+    0x66a47994874d6ef6u64, 0x4a55b232301e3f0cu64, 0x3f47eed9e9ebcd02u64, 0x13b6257f5eb89cf8u64,
+    0x788534ba06f12738u64, 0x5474ff1cb1a276c2u64, 0x2166a3f7685784ccu64, 0x0d976851df04d536u64,
+    0xcb421a20dbbc60d0u64, 0xe7b3d1866cef312au64, 0x92a18d6db51ac324u64, 0xbe5046cb024992deu64,
+    0x9db12bfaf5c4e7c3u64, 0xb140e05c4297b639u64, 0xc452bcb79b624437u64, 0xe8a377112c3115cdu64,
+    0x2e7605602889a02bu64, 0x0287cec69fdaf1d1u64, 0x7795922d462f03dfu64, 0x5b64598bf17c5225u64,
+    0xc15d213aa4d7a795u64, 0xedacea9c1384f66fu64, 0x98beb677ca710461u64, 0xb44f7dd17d22559bu64,
+    0x729a0fa0799ae07du64, 0x5e6bc406cec9b187u64, 0x2b7998ed173c4389u64, 0x0788534ba06f1273u64,
+    0x24693e7a57e2676eu64, 0x0898f5dce0b13694u64, 0x7d8aa9373944c49au64, 0x517b62918e179560u64,
+    0x97ae10e08aaf2086u64, 0xbb5fdb463dfc717cu64, 0xce4d87ade4098372u64, 0xe2bc4c0b535ad288u64,
+    0x898f5dce0b136948u64, 0xa57e9668bc4038b2u64, 0xd06cca8365b5cabcu64, 0xfc9d0125d2e69b46u64,
+    0x3a487354d65e2ea0u64, 0x16b9b8f2610d7f5au64, 0x63abe419b8f88d54u64, 0x4f5a2fbf0fabdcaeu64,
+    0x6cbb428ef826a9b3u64, 0x404a89284f75f849u64, 0x3558d5c396800a47u64, 0x19a91e6521d35bbdu64,
+    0xdf7c6c14256bee5bu64, 0xf38da7b29238bfa1u64, 0x869ffb594bcd4dafu64, 0xaa6e30fffc9e1c55u64,
+    0x50f9d8d3fb5e3a2fu64, 0x7c0813754c0d6bd5u64, 0x091a4f9e95f899dbu64, 0x25eb843822abc821u64,
+    0xe33ef64926137dc7u64, 0xcfcf3def91402c3du64, 0xbadd610448b5de33u64, 0x962caaa2ffe68fc9u64,
+    0xb5cdc793086bfad4u64, 0x993c0c35bf38ab2eu64, 0xec2e50de66cd5920u64, 0xc0df9b78d19e08dau64,
+    0x060ae909d526bd3cu64, 0x2afb22af6275ecc6u64, 0x5fe97e44bb801ec8u64, 0x7318b5e20cd34f32u64,
+    0x182ba427549af4f2u64, 0x34da6f81e3c9a508u64, 0x41c8336a3a3c5706u64, 0x6d39f8cc8d6f06fcu64,
+    0xabec8abd89d7b31au64, 0x871d411b3e84e2e0u64, 0xf20f1df0e77110eeu64, 0xdefed65650224114u64,
+    0xfd1fbb67a7af3409u64, 0xd1ee70c110fc65f3u64, 0xa4fc2c2ac90997fdu64, 0x880de78c7e5ac607u64,
+    0x4ed895fd7ae273e1u64, 0x62295e5bcdb1221bu64, 0x173b02b01444d015u64, 0x3bcac916a31781efu64,
+    0x60ae909d526bd3cau64, 0x4c5f5b3be5388230u64, 0x394d07d03ccd703eu64, 0x15bccc768b9e21c4u64,
+    0xd369be078f269422u64, 0xff9875a13875c5d8u64, 0x8a8a294ae18037d6u64, 0xa67be2ec56d3662cu64,
+    0x859a8fdda15e1331u64, 0xa96b447b160d42cbu64, 0xdc791890cff8b0c5u64, 0xf088d33678abe13fu64,
+    0x365da1477c1354d9u64, 0x1aac6ae1cb400523u64, 0x6fbe360a12b5f72du64, 0x434ffdaca5e6a6d7u64,
+    0x287cec69fdaf1d17u64, 0x048d27cf4afc4cedu64, 0x719f7b249309bee3u64, 0x5d6eb082245aef19u64,
+    0x9bbbc2f320e25affu64, 0xb74a095597b10b05u64, 0xc25855be4e44f90bu64, 0xeea99e18f917a8f1u64,
+    0xcd48f3290e9addecu64, 0xe1b9388fb9c98c16u64, 0x94ab6464603c7e18u64, 0xb85aafc2d76f2fe2u64,
+    0x7e8fddb3d3d79a04u64, 0x527e16156484cbfeu64, 0x276c4afebd7139f0u64, 0x0b9d81580a22680au64,
+    0xf10a69740de24e70u64, 0xddfba2d2bab11f8au64, 0xa8e9fe396344ed84u64, 0x8418359fd417bc7eu64,
+    0x42cd47eed0af0998u64, 0x6e3c8c4867fc5862u64, 0x1b2ed0a3be09aa6cu64, 0x37df1b05095afb96u64,
+    0x143e7634fed78e8bu64, 0x38cfbd924984df71u64, 0x4ddde17990712d7fu64, 0x612c2adf27227c85u64,
+    0xa7f958ae239ac963u64, 0x8b08930894c99899u64, 0xfe1acfe34d3c6a97u64, 0xd2eb0445fa6f3b6du64,
+    0xb9d81580a22680adu64, 0x9529de261575d157u64, 0xe03b82cdcc802359u64, 0xccca496b7bd372a3u64,
+    0x0a1f3b1a7f6bc745u64, 0x26eef0bcc83896bfu64, 0x53fcac5711cd64b1u64, 0x7f0d67f1a69e354bu64,
+    0x5cec0ac051134056u64, 0x701dc166e64011acu64, 0x050f9d8d3fb5e3a2u64, 0x29fe562b88e6b258u64,
+    0xef2b245a8c5e07beu64, 0xc3daeffc3b0d5644u64, 0xb6c8b317e2f8a44au64, 0x9a3978b155abf5b0u64,
+]
+
+/// Computes the 64-bit Avro Rabin fingerprint (`CRC-64-AVRO`) over raw `data` bytes.
+@overflow(wrap)
+pub fn rabin_fingerprint_bytes(data: [u8]) -> u64 {
+    let fp: u64 = RABIN_EMPTY
+    for i in 0u64..data.len() {
+        let idx: u64 = (fp ^ data[i].to_u64()) & 0xFFu64
+        fp = (fp >> 8u64) ^ RABIN_FP_TABLE[idx]
+    }
+    fp
+}
+
+/// Computes the 64-bit Avro Rabin fingerprint over a UTF-8 string (such as a Parsing Canonical Form).
+@inline
+pub fn rabin_fingerprint_str(s: str) -> u64 {
+    let bytes: [u8] = s
+    rabin_fingerprint_bytes(bytes)
+}
+
+/// Computes the 64-bit Avro Rabin fingerprint over raw `data` as a signed `i64` (matching
+/// Apache Avro's `SchemaNormalization.fingerprint64` convention).
+@inline
+pub fn rabin_fingerprint_i64(data: [u8]) -> i64 {
+    rabin_fingerprint_bytes(data).to_i64()
+}
+
+/// Computes the 8-byte little-endian Avro Rabin fingerprint digest over raw `data`.
+pub fn rabin_fingerprint_le(data: [u8]) -> [u8; 8] {
+    let fp: u64 = rabin_fingerprint_bytes(data)
+    [
+        (fp & 0xFFu64).to_u8(),
+        ((fp >> 8u64) & 0xFFu64).to_u8(),
+        ((fp >> 16u64) & 0xFFu64).to_u8(),
+        ((fp >> 24u64) & 0xFFu64).to_u8(),
+        ((fp >> 32u64) & 0xFFu64).to_u8(),
+        ((fp >> 40u64) & 0xFFu64).to_u8(),
+        ((fp >> 48u64) & 0xFFu64).to_u8(),
+        ((fp >> 56u64) & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Computes the 64-bit Avro Rabin fingerprint of `schema`'s Parsing Canonical Form.
+pub fn rabin_fingerprint(schema: SchemaSet) -> u64 {
+    let pcf: str = schema.canonical_form()
+    rabin_fingerprint_str(pcf)
+}
+
+/// Computes the signed 64-bit Avro Rabin fingerprint of `schema`'s Parsing Canonical Form.
+@inline
+pub fn rabin_fingerprint_schema_i64(schema: SchemaSet) -> i64 {
+    rabin_fingerprint(schema).to_i64()
+}
+
+/// Method convenience alias for `rabin_fingerprint(s)`.
+@inline
+pub fn SchemaSet.rabin_fingerprint(s: SchemaSet) -> u64 {
+    rabin_fingerprint(s)
+}
+
+// ---------------------------------------------------------------------------
+// Single-Object Encoding (0xC3 0x01 + 8-byte LE Rabin Fingerprint + Datum)
+// ---------------------------------------------------------------------------
+
+/// Builds the 10-byte Avro Single-Object Encoding header (`0xC3 0x01` + 8-byte LE Rabin fingerprint).
+pub fn single_object_header(schema: SchemaSet) -> [u8; 10] {
+    let fp: u64 = rabin_fingerprint(schema)
+    [
+        SINGLE_OBJECT_MAGIC_0,
+        SINGLE_OBJECT_MAGIC_1,
+        (fp & 0xFFu64).to_u8(),
+        ((fp >> 8u64) & 0xFFu64).to_u8(),
+        ((fp >> 16u64) & 0xFFu64).to_u8(),
+        ((fp >> 24u64) & 0xFFu64).to_u8(),
+        ((fp >> 32u64) & 0xFFu64).to_u8(),
+        ((fp >> 40u64) & 0xFFu64).to_u8(),
+        ((fp >> 48u64) & 0xFFu64).to_u8(),
+        ((fp >> 56u64) & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Validates the 10-byte Single-Object Encoding header (`0xC3 0x01` magic + 8-byte LE fingerprint)
+/// and returns the embedded 64-bit Rabin fingerprint (useful for schema registry lookup).
+pub fn parse_single_object_header(bytes: [u8]) -> u64 fails { AvroError } {
+    if bytes.len() < SINGLE_OBJECT_HEADER_LEN {
+        fail AvroError.InvalidHeader {
+            message: "single-object message shorter than 10-byte header (${bytes.len()} bytes)",
+        }
+    }
+    if bytes[0u64] != SINGLE_OBJECT_MAGIC_0 || bytes[1u64] != SINGLE_OBJECT_MAGIC_1 {
+        fail AvroError.InvalidMagic {
+            message: "expected Avro single-object magic 0xC3 0x01, got ${bytes[0u64]} ${bytes[1u64]}",
+        }
+    }
+    std.bytes.load_u64_le(bytes, 2u64)
+}
+
+/// Encodes `value` using Avro 1.11 Single-Object Encoding (`0xC3 0x01` + 8-byte LE Rabin
+/// fingerprint of `schema` + binary datum).
+pub fn encode_single_object(schema: SchemaSet, value: Value) -> Vec<u8> fails { AvroError } {
+    let hdr: [u8; 10] = single_object_header(schema)
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    out.push_bytes(hdr)
+    encode_into(schema, value, mut out)?
+    out
+}
+
+/// Decodes an Avro Single-Object Encoding message, verifying both the `0xC3 0x01` magic bytes
+/// and that the 8-byte LE Rabin fingerprint matches `schema`.
+pub fn decode_single_object(schema: SchemaSet, bytes: [u8]) -> Value fails { AvroError } {
+    decode_single_object_with_options(schema, bytes, DecodeOptions.default())?
+}
+
+/// Decodes an Avro Single-Object Encoding message with custom `DecodeOptions`.
+pub fn decode_single_object_with_options(
+    schema: SchemaSet,
+    bytes: [u8],
+    opts: DecodeOptions,
+) -> Value fails { AvroError } {
+    let actual_fp: u64 = parse_single_object_header(bytes)?
+    let expected_fp: u64 = rabin_fingerprint(schema)
+    if actual_fp != expected_fp {
+        fail AvroError.FingerprintMismatch { expected: expected_fp, actual: actual_fp }
+    }
+    let pos: u64 = SINGLE_OBJECT_HEADER_LEN
+    let val: Value = decode_prefix(schema, bytes, mut pos, opts)?
+    if pos != bytes.len() {
+        fail AvroError.TrailingBytes { expected: pos, actual: bytes.len() }
+    }
+    val
+}
+
+/// Decodes an Avro Single-Object Encoding message written with `writer` and resolves it into `reader`.
+pub fn decode_single_object_with_resolution(
+    writer: SchemaSet,
+    reader: SchemaSet,
+    bytes: [u8],
+) -> Value fails { AvroError } {
+    decode_single_object_with_resolution_options(writer, reader, bytes, DecodeOptions.default())?
+}
+
+/// Decodes an Avro Single-Object Encoding message with schema resolution and custom `DecodeOptions`.
+pub fn decode_single_object_with_resolution_options(
+    writer: SchemaSet,
+    reader: SchemaSet,
+    bytes: [u8],
+    opts: DecodeOptions,
+) -> Value fails { AvroError } {
+    let actual_fp: u64 = parse_single_object_header(bytes)?
+    let expected_fp: u64 = rabin_fingerprint(writer)
+    if actual_fp != expected_fp {
+        fail AvroError.FingerprintMismatch { expected: expected_fp, actual: actual_fp }
+    }
+    let pos: u64 = SINGLE_OBJECT_HEADER_LEN
+    let val: Value = decode_prefix_with_resolution(writer, reader, bytes, mut pos, opts)?
+    if pos != bytes.len() {
+        fail AvroError.TrailingBytes { expected: pos, actual: bytes.len() }
+    }
+    val
+}

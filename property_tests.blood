@@ -1,0 +1,203 @@
+/// Property and fuzz tests using `std.Tape`:
+/// - ZigZag + LEB128 bijection and byte-width bounds over arbitrary `i32`/`i64`
+/// - Lossless Binary & JSON datum roundtrips over generated Avro values
+/// - Single-Object Encoding and OCF multi-block roundtrip invariants
+/// - Trap-free robustness on arbitrary byte inputs for all parsers/decoders
+namespace avro
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+priv fn draw_str(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 4u64)
+    for _ in 0u64..n {
+        let k: u64 = t.pick(6u64)
+        if k == 0u64 {
+            out.push_byte('"')
+        } else if k == 1u64 {
+            out.push_byte('\\')
+        } else if k == 2u64 {
+            // UTF-8 'é'
+            out.push_byte(0xC3u8)
+            out.push_byte(0xA9u8)
+        } else {
+            out.push_byte((32u64 + t.pick(95u64)).to_u8())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn draw_fixed4(mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    for _ in 0u64..4u64 {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn complex_record_schema() -> SchemaSet fails { AvroError } {
+    SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "PropRecord",
+      "namespace": "test.prop",
+      "fields": [
+        {"name": "b", "type": "boolean"},
+        {"name": "i", "type": "int"},
+        {"name": "l", "type": "long"},
+        {"name": "f", "type": "float"},
+        {"name": "d", "type": "double"},
+        {"name": "raw", "type": "bytes"},
+        {"name": "text", "type": "string"},
+        {"name": "fix", "type": {"type": "fixed", "name": "Tag4", "size": 4}},
+        {"name": "kind", "type": {"type": "enum", "name": "Kind", "symbols": ["ONE", "TWO", "THREE"]}},
+        {"name": "opt", "type": ["null", "string", "long"]},
+        {"name": "nums", "type": {"type": "array", "items": "int"}},
+        {"name": "kv", "type": {"type": "map", "values": "bytes"}}
+      ]
+    }
+    """)?
+}
+
+priv fn draw_complex_record(mut t: std.Tape) -> Value {
+    let b: bool = t.pick(2u64) == 1u64
+    let i: i32 = t.pick(0x1_0000_0000u64).to_u32().to_i32()
+    let l: i64 = draw_u64(mut t).to_i64()
+    let f_raw: i64 = t.pick(20000u64).to_i64() - 10000i64
+    let f: f32 = f_raw.to_f32() / 8.0f32
+    let d_raw: i64 = t.pick(200000u64).to_i64() - 100000i64
+    let d: f64 = d_raw.to_f64() / 16.0
+    let raw: Vec<u8> = draw_bytes(mut t, 12u64)
+    let text: str = draw_str(mut t, 10u64)
+    let fix: Vec<u8> = draw_fixed4(mut t)
+
+    let sym_idx: u64 = t.pick(3u64)
+    let sym_str: str = if sym_idx == 0u64 { "ONE" } else if sym_idx == 1u64 { "TWO" } else { "THREE" }
+
+    let opt_branch: u64 = t.pick(3u64)
+    let opt_val: Value = if opt_branch == 0u64 {
+        .Union(0u32, .Null)
+    } else if opt_branch == 1u64 {
+        .Union(1u32, .String(draw_str(mut t, 8u64)))
+    } else {
+        .Union(2u32, .Long(draw_u64(mut t).to_i64()))
+    }
+
+    let arr_len: u64 = t.pick(6u64)
+    let nums: Vec<Value> = Vec.with_capacity<Value>(arr_len)
+    for _ in 0u64..arr_len {
+        nums.push(.Int(t.pick(0x1_0000_0000u64).to_u32().to_i32()))
+    }
+
+    let map_len: u64 = t.pick(4u64)
+    let kv: Vec<(str, Value)> = Vec.with_capacity<(str, Value)>(map_len)
+    for mi in 0u64..map_len {
+        kv.push(("k${mi}", .Bytes(draw_bytes(mut t, 8u64))))
+    }
+
+    .Record([
+        ("b", .Boolean(b)),
+        ("i", .Int(i)),
+        ("l", .Long(l)),
+        ("f", .Float(f)),
+        ("d", .Double(d)),
+        ("raw", .Bytes(move raw)),
+        ("text", .String(text)),
+        ("fix", .Fixed(move fix)),
+        ("kind", .Enum(sym_idx.to_u32(), sym_str)),
+        ("opt", move opt_val),
+        ("nums", .Array(move nums)),
+        ("kv", .Map(move kv)),
+    ])
+}
+
+test "property: ZigZag and varint bijection + length bounds" (_seed: u64, mut t: std.Tape) {
+    for _ in 0u64..32u64 {
+        let i: i32 = t.pick(0x1_0000_0000u64).to_u32().to_i32()
+        assert zigzag_decode_i32(zigzag_encode_i32(i)) == i
+        let buf32: Vec<u8> = Vec.new<u8>()
+        write_varint_i32(mut buf32, i)
+        assert buf32.len() >= 1u64 && buf32.len() <= 5u64
+        let p32: u64 = 0u64
+        assert read_varint_i32(buf32.view_of(), mut p32)? == i
+        assert p32 == buf32.len()
+
+        let l: i64 = draw_u64(mut t).to_i64()
+        assert zigzag_decode_i64(zigzag_encode_i64(l)) == l
+        let buf64: Vec<u8> = Vec.new<u8>()
+        write_varint_i64(mut buf64, l)
+        assert buf64.len() >= 1u64 && buf64.len() <= 10u64
+        let p64: u64 = 0u64
+        assert read_varint_i64(buf64.view_of(), mut p64)? == l
+        assert p64 == buf64.len()
+    }
+}
+
+test "property: binary, JSON, Single-Object, and OCF lossless roundtrip" (_seed: u64, mut t: std.Tape) {
+    let schema: SchemaSet = complex_record_schema()?
+    let v1: Value = draw_complex_record(mut t)
+    let v2: Value = draw_complex_record(mut t)
+
+    // Binary datum roundtrip
+    let b1: Vec<u8> = encode(schema, v1)?
+    assert value_bit_eq(decode(schema, b1.view_of())?, v1)
+
+    // Avro JSON datum roundtrip (including arbitrary 0..=255 bytes!)
+    let j1: str = to_json(schema, v1)?
+    assert value_bit_eq(from_json(schema, j1)?, v1)
+
+    // Single-Object Encoding roundtrip
+    let so: Vec<u8> = encode_single_object(schema, v1)?
+    assert value_bit_eq(decode_single_object(schema, so.view_of())?, v1)
+
+    // OCF multi-block roundtrip with random sync marker & block threshold
+    let marker: [u8; 16] = [0u8; 16]
+    for mi in 0u64..16u64 {
+        marker[mi] = t.pick(256u64).to_u8()
+    }
+    let blk_sz: u64 = 8u64 + t.pick(64u64)
+    let w: OcfWriter = OcfWriter.with_block_size(schema, marker, blk_sz)
+    w.append(v1)?
+    w.append(v2)?
+    let ocf: Vec<u8> = w.finish()
+    let r: OcfReader = OcfReader.from_bytes(ocf.view_of())?
+    let read_back: Vec<Value> = r.read_all()?
+    assert read_back.len() == 2u64
+    assert value_bit_eq(read_back[0u64], v1)
+    assert value_bit_eq(read_back[1u64], v2)
+}
+
+test "property: trap-free parsing and decoding on arbitrary random bytes" (_seed: u64, mut t: std.Tape) {
+    let schema: SchemaSet = complex_record_schema()?
+    let opts: DecodeOptions = DecodeOptions { max_depth: 32u64, max_allocation_bytes: 8192u64 }
+    let fuzz: Vec<u8> = draw_bytes(mut t, 64u64)
+
+    // None of these may trap on arbitrary byte inputs.
+    let r_bin: Result<Value, AvroError> = try decode_with_options(schema, fuzz.view_of(), opts)
+    assert r_bin.is_ok() || r_bin.is_err()
+
+    let r_so: Result<Value, AvroError> = try decode_single_object_with_options(schema, fuzz.view_of(), opts)
+    assert r_so.is_ok() || r_so.is_err()
+
+    let r_ocf: Result<Vec<Value>, AvroError> = try {
+        let reader: OcfReader = OcfReader.from_bytes_with_options(fuzz.view_of(), .None, opts)?
+        reader.read_all()?
+    }
+    assert r_ocf.is_ok() || r_ocf.is_err()
+
+    let r_schema: Result<SchemaSet, AvroError> = try SchemaSet.parse_bytes(fuzz.view_of())
+    assert r_schema.is_ok() || r_schema.is_err()
+}

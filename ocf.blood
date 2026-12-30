@@ -1,0 +1,569 @@
+/// Apache Avro 1.11 Object Container File (OCF) writer and reader (`Obj\x01`).
+///
+/// Supports the built-in `"null"` codec with zero capabilities (`caps: []`), explicit
+/// deterministic 16-byte sync markers, custom user metadata, multi-block buffering and reading,
+/// optional schema evolution on read, decompression-bomb / zero-width count protection, and an
+/// optional `service CompressionCodec` hook to plug in `deflate`, `zstd`, `snappy`, or custom codecs.
+namespace avro
+
+/// Official 4-byte Avro Object Container File magic header (`Obj\x01`).
+pub const OCF_MAGIC: [u8; 4] = [0x4Fu8, 0x62u8, 0x6Au8, 0x01u8]
+
+/// Default target uncompressed block size in bytes before auto-flushing a data block (16 KiB).
+pub const DEFAULT_OCF_BLOCK_SIZE: u64 = 16000u64
+
+/// Pluggable compression codec interface for Avro Object Container File blocks.
+///
+/// Provide `NullCodec` (built-in identity codec) or a custom layer implementing `deflate`,
+/// `zstd`, `snappy`, etc. Core OCF operations without compression require no `provide`.
+pub service CompressionCodec {
+    /// Returns the Avro metadata codec name written to `"avro.codec"` (e.g. `"null"`, `"deflate"`, `"zstandard"`).
+    fn codec_name() -> str
+    /// Compresses a single OCF block payload.
+    fn compress(data: [u8]) -> Vec<u8> fails { AvroError }
+    /// Decompresses a single OCF block payload, refusing outputs exceeding `max_bytes`.
+    fn decompress(data: [u8], max_bytes: u64) -> Vec<u8> fails { AvroError }
+}
+
+/// Built-in Avro `"null"` (uncompressed) `CompressionCodec` layer.
+pub layer NullCodec: CompressionCodec {
+    fn codec_name() -> str { "null" }
+    fn compress(data: [u8]) -> Vec<u8> fails { AvroError } { data.to_vec() }
+    fn decompress(data: [u8], max_bytes: u64) -> Vec<u8> fails { AvroError } {
+        if data.len() > max_bytes {
+            fail AvroError.MaxAllocationExceeded { desired: data.len(), max_bytes }
+        }
+        data.to_vec()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OCF Writer
+// ---------------------------------------------------------------------------
+
+/// Stateful Apache Avro 1.11 Object Container File writer.
+pub struct OcfWriter {
+    priv schema: SchemaSet,
+    priv sync_marker: [u8; 16],
+    priv block_size: u64,
+    priv metadata: Vec<(str, Vec<u8>)>,
+    priv out: Vec<u8>,
+    priv block_buf: Vec<u8>,
+    priv block_count: u64,
+    priv header_written: bool,
+    priv blocks_written: u64,
+}
+
+/// Creates a new `OcfWriter` with the default 16 KiB block threshold and an explicit 16-byte `sync_marker`.
+pub fn OcfWriter.new(move schema: SchemaSet, sync_marker: [u8; 16]) -> OcfWriter {
+    OcfWriter.with_block_size(move schema, sync_marker, DEFAULT_OCF_BLOCK_SIZE)
+}
+
+/// Creates a new `OcfWriter` with a custom target uncompressed block byte size (`block_size`).
+pub fn OcfWriter.with_block_size(
+    move schema: SchemaSet,
+    sync_marker: [u8; 16],
+    block_size: u64,
+) -> OcfWriter {
+    let eff_block_size: u64 = if block_size == 0u64 { 1u64 } else { block_size }
+    OcfWriter {
+        schema: move schema,
+        sync_marker,
+        block_size: eff_block_size,
+        metadata: Vec.new<(str, Vec<u8>)>(),
+        out: Vec.with_capacity<u8>(256u64),
+        block_buf: Vec.with_capacity<u8>(std.num.min<u64>(eff_block_size, 65536u64)),
+        block_count: 0u64,
+        header_written: false,
+        blocks_written: 0u64,
+    }
+}
+
+/// Adds a custom user metadata key-value entry before the header is written.
+/// Rejects reserved keys starting with `"avro."` or writes after the header has been emitted.
+pub fn OcfWriter.add_metadata(
+    mut w: OcfWriter,
+    key: str,
+    move value: Vec<u8>,
+) fails { AvroError } {
+    if w.header_written {
+        fail AvroError.InvalidHeader {
+            message: "cannot add OCF metadata after header has already been written",
+        }
+    }
+    if key.starts_with("avro.") {
+        fail AvroError.InvalidHeader {
+            message: "custom OCF metadata key '${key}' must not start with reserved prefix 'avro.'",
+        }
+    }
+    for i in 0u64..w.metadata.len() {
+        if w.metadata[i].0 == key {
+            w.metadata[i] = (key.clone(), move value)
+            return
+        }
+    }
+    w.metadata.push((key.clone(), move value))
+}
+
+/// Returns the 16-byte sync marker configured on `w`.
+@inline
+pub fn OcfWriter.sync_marker(w: OcfWriter) -> [u8; 16] {
+    w.sync_marker
+}
+
+/// Returns the number of flushed data blocks written so far.
+@inline
+pub fn OcfWriter.blocks_written(w: OcfWriter) -> u64 {
+    w.blocks_written
+}
+
+/// Emits the OCF header (`Obj\x01`, metadata map, 16-byte sync marker) once with `codec_name`.
+priv fn write_ocf_header(mut w: OcfWriter, codec_name: str) {
+    if w.header_written {
+        return
+    }
+    w.out.push_bytes(OCF_MAGIC)
+
+    // Metadata is an Avro `map<bytes>`: 2 required entries (`avro.schema`, `avro.codec`) + custom entries.
+    let total_entries: u64 = 2u64 + w.metadata.len()
+    write_varint_i64(mut w.out, total_entries.to_i64())
+
+    // Entry 1: "avro.schema"
+    let schema_json: str = w.schema.to_json_schema()
+    let schema_bytes: [u8] = schema_json
+    write_varint_i64(mut w.out, 11i64)
+    w.out.push_bytes("avro.schema")
+    write_varint_i64(mut w.out, schema_bytes.len().to_i64())
+    w.out.push_bytes(schema_bytes)
+
+    // Entry 2: "avro.codec"
+    let codec_bytes: [u8] = codec_name
+    write_varint_i64(mut w.out, 10i64)
+    w.out.push_bytes("avro.codec")
+    write_varint_i64(mut w.out, codec_bytes.len().to_i64())
+    w.out.push_bytes(codec_bytes)
+
+    // Custom user metadata entries
+    for i in 0u64..w.metadata.len() {
+        let kb: [u8] = w.metadata[i].0
+        let vb: [u8] = w.metadata[i].1.view_of()
+        write_varint_i64(mut w.out, kb.len().to_i64())
+        w.out.push_bytes(kb)
+        write_varint_i64(mut w.out, vb.len().to_i64())
+        w.out.push_bytes(vb)
+    }
+
+    // Avro map block terminator `0`
+    w.out.push(0u8)
+
+    // 16-byte sync marker
+    w.out.push_bytes(w.sync_marker)
+    w.header_written = true
+}
+
+/// Appends `value` to the current block using the built-in `"null"` codec, auto-flushing
+/// when the buffered block reaches `block_size`.
+pub fn OcfWriter.append(mut w: OcfWriter, value: Value) fails { AvroError } {
+    write_ocf_header(mut w, "null")
+    encode_into(w.schema, value, mut w.block_buf)?
+    w.block_count += 1u64
+    if w.block_buf.len() >= w.block_size {
+        w.flush_block()
+    }
+}
+
+/// Flushes any buffered datums as an uncompressed (`"null"`) OCF data block.
+pub fn OcfWriter.flush_block(mut w: OcfWriter) {
+    write_ocf_header(mut w, "null")
+    if w.block_count == 0u64 {
+        return
+    }
+    write_varint_i64(mut w.out, w.block_count.to_i64())
+    write_varint_i64(mut w.out, w.block_buf.len().to_i64())
+    w.out.push_bytes(w.block_buf.view_of())
+    w.out.push_bytes(w.sync_marker)
+    w.block_buf.clear()
+    w.block_count = 0u64
+    w.blocks_written += 1u64
+}
+
+/// Finalizes the OCF file (ensuring header + final block are written) and returns the raw bytes.
+pub fn OcfWriter.finish(move w: OcfWriter) -> Vec<u8> {
+    w.flush_block()
+    move w.out
+}
+
+/// Appends `value` using the active `CompressionCodec` service layer, auto-flushing when
+/// the buffered uncompressed payload reaches `block_size`.
+pub fn OcfWriter.append_with_codec(mut w: OcfWriter, value: Value) needs { CompressionCodec } fails { AvroError } {
+    write_ocf_header(mut w, CompressionCodec.codec_name())
+    encode_into(w.schema, value, mut w.block_buf)?
+    w.block_count += 1u64
+    if w.block_buf.len() >= w.block_size {
+        w.flush_block_with_codec()?
+    }
+}
+
+/// Flushes any buffered datums as a compressed OCF data block via `CompressionCodec`.
+pub fn OcfWriter.flush_block_with_codec(mut w: OcfWriter) needs { CompressionCodec } fails { AvroError } {
+    write_ocf_header(mut w, CompressionCodec.codec_name())
+    if w.block_count == 0u64 {
+        return
+    }
+    let compressed: Vec<u8> = CompressionCodec.compress(w.block_buf.view_of())?
+    write_varint_i64(mut w.out, w.block_count.to_i64())
+    write_varint_i64(mut w.out, compressed.len().to_i64())
+    w.out.push_bytes(compressed.view_of())
+    w.out.push_bytes(w.sync_marker)
+    w.block_buf.clear()
+    w.block_count = 0u64
+    w.blocks_written += 1u64
+}
+
+/// Finalizes a codec-compressed OCF file and returns the complete bytes.
+pub fn OcfWriter.finish_with_codec(move w: OcfWriter) -> Vec<u8> needs { CompressionCodec } fails { AvroError } {
+    w.flush_block_with_codec()?
+    move w.out
+}
+
+// ---------------------------------------------------------------------------
+// OCF Reader
+// ---------------------------------------------------------------------------
+
+/// Stateful Apache Avro 1.11 Object Container File reader over an in-memory byte buffer.
+pub struct OcfReader {
+    priv data: Vec<u8>,
+    priv pos: u64,
+    priv writer_schema: SchemaSet,
+    priv reader_schema: Option<SchemaSet>,
+    priv codec: str,
+    priv sync_marker: [u8; 16],
+    priv user_metadata: Vec<(str, Vec<u8>)>,
+    priv block_buf: Vec<u8>,
+    priv block_pos: u64,
+    priv remaining_in_block: u64,
+    priv blocks_read: u64,
+    priv opts: DecodeOptions,
+}
+
+/// Opens an OCF byte buffer using the built-in `"null"` codec and default `DecodeOptions`.
+pub fn OcfReader.from_bytes(bytes: [u8]) -> OcfReader fails { AvroError } {
+    OcfReader.from_bytes_with_options(bytes, .None, DecodeOptions.default())?
+}
+
+/// Opens an OCF byte buffer with schema resolution (`reader_schema`) and default `DecodeOptions`.
+pub fn OcfReader.with_reader_schema(bytes: [u8], move reader_schema: SchemaSet) -> OcfReader fails { AvroError } {
+    OcfReader.from_bytes_with_options(bytes, .Some(move reader_schema), DecodeOptions.default())?
+}
+
+/// Opens an OCF byte buffer with optional `reader_schema` and custom `DecodeOptions`
+/// (validating `"null"` codec on header).
+pub fn OcfReader.from_bytes_with_options(
+    bytes: [u8],
+    move reader_schema: Option<SchemaSet>,
+    opts: DecodeOptions,
+) -> OcfReader fails { AvroError } {
+    let reader: OcfReader = parse_ocf_header(bytes, move reader_schema, opts)?
+    if reader.codec != "null" {
+        fail AvroError.UnsupportedCodec { codec: reader.codec.clone() }
+    }
+    reader
+}
+
+/// Opens an OCF byte buffer whose header codec matches the active `CompressionCodec` layer
+/// (or `"null"`).
+pub fn OcfReader.from_bytes_with_codec(
+    bytes: [u8],
+    move reader_schema: Option<SchemaSet>,
+    opts: DecodeOptions,
+) -> OcfReader needs { CompressionCodec } fails { AvroError } {
+    let reader: OcfReader = parse_ocf_header(bytes, move reader_schema, opts)?
+    let expected: str = CompressionCodec.codec_name()
+    if reader.codec != "null" && reader.codec != expected {
+        fail AvroError.UnsupportedCodec { codec: reader.codec.clone() }
+    }
+    reader
+}
+
+/// Parses the OCF magic header, metadata map (`avro.schema`, `avro.codec`, custom metadata),
+/// and 16-byte sync marker.
+priv fn parse_ocf_header(
+    bytes: [u8],
+    move reader_schema: Option<SchemaSet>,
+    opts: DecodeOptions,
+) -> OcfReader fails { AvroError } {
+    if bytes.len() < 4u64 {
+        fail AvroError.InvalidMagic {
+            message: "OCF input shorter than 4-byte magic (${bytes.len()} bytes)",
+        }
+    }
+    if bytes[0u64] != OCF_MAGIC[0u64]
+        || bytes[1u64] != OCF_MAGIC[1u64]
+        || bytes[2u64] != OCF_MAGIC[2u64]
+        || bytes[3u64] != OCF_MAGIC[3u64]
+    {
+        fail AvroError.InvalidMagic {
+            message: "invalid Avro OCF magic header (expected Obj\\x01)",
+        }
+    }
+
+    let pos: u64 = 4u64
+    let meta_budget: DecodeBudget = new_decode_budget(opts)
+    let schema_bytes_opt: Option<Vec<u8>> = .None
+    let codec_name: str = "null"
+    let user_meta: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+
+    // Decode header metadata map (`map<bytes>` with multi-block / negative-count support).
+    while true {
+        let hdr: (u64, Option<u64>) = read_block_header(bytes, mut pos)?
+        let count: u64 = hdr.0
+        if count == 0u64 {
+            break
+        }
+        debit_items(mut meta_budget, count)?
+        let block_start: u64 = pos
+        for _ in 0u64..count {
+            let k: str = read_avro_string(bytes, mut pos, mut meta_budget)?
+            let v: Vec<u8> = read_avro_bytes(bytes, mut pos, mut meta_budget)?
+            if k == "avro.schema" {
+                schema_bytes_opt = .Some(move v)
+            } else if k == "avro.codec" {
+                let cstr: str = try {
+                    std.bytes.to_str(v.view_of())?
+                } catch {
+                    std.Malformed { at } => fail AvroError.InvalidUtf8 { at },
+                }
+                codec_name = cstr
+            } else if !k.starts_with("avro.") {
+                user_meta.push((k, move v))
+            }
+        }
+        match hdr.1 {
+            .Some(expected_bytes) => {
+                if pos - block_start != expected_bytes {
+                    fail AvroError.InvalidHeader {
+                        message: "OCF metadata map block byte size mismatch",
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let schema_bytes: Vec<u8> = match schema_bytes_opt {
+        .Some(sb) => move sb,
+        .None => fail AvroError.InvalidHeader {
+            message: "OCF header metadata is missing required 'avro.schema'",
+        },
+    }
+    let writer_schema: SchemaSet = SchemaSet.parse_bytes(schema_bytes.view_of())?
+
+    if bytes.len() - pos < 16u64 {
+        fail AvroError.UnexpectedEof { at: pos }
+    }
+    let marker: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        marker[i] = bytes[pos + i]
+    }
+    pos += 16u64
+
+    OcfReader {
+        data: bytes.to_vec(),
+        pos,
+        writer_schema: move writer_schema,
+        reader_schema: move reader_schema,
+        codec: codec_name,
+        sync_marker: marker,
+        user_metadata: move user_meta,
+        block_buf: Vec.new<u8>(),
+        block_pos: 0u64,
+        remaining_in_block: 0u64,
+        blocks_read: 0u64,
+        opts,
+    }
+}
+
+/// Borrows the writer `SchemaSet` parsed from the OCF header.
+@inline
+pub fn OcfReader.writer_schema(r: OcfReader) -> view SchemaSet {
+    r.writer_schema
+}
+
+/// Borrows the codec name declared in `"avro.codec"` (defaults to `"null"`).
+@inline
+pub fn OcfReader.codec(r: OcfReader) -> view str {
+    r.codec
+}
+
+/// Returns the 16-byte sync marker from the OCF header.
+@inline
+pub fn OcfReader.sync_marker(r: OcfReader) -> [u8; 16] {
+    r.sync_marker
+}
+
+/// Borrows all custom user metadata `(key, bytes)` pairs from the OCF header.
+@inline
+pub fn OcfReader.metadata(r: OcfReader) -> view Vec<(str, Vec<u8>)> {
+    r.user_metadata
+}
+
+/// Looks up a custom metadata entry by `key`.
+pub fn OcfReader.get_metadata(r: OcfReader, key: str) -> Option<view Vec<u8>> {
+    for i in 0u64..r.user_metadata.len() {
+        if r.user_metadata[i].0 == key {
+            return .Some(r.user_metadata[i].1)
+        }
+    }
+    .None
+}
+
+/// Returns the number of OCF data blocks read so far.
+@inline
+pub fn OcfReader.blocks_read(r: OcfReader) -> u64 {
+    r.blocks_read
+}
+
+/// Reads the next raw OCF block header, payload, and verifies its trailing 16-byte sync marker.
+/// Returns `.None` at clean EOF, or `.Some((object_count, raw_compressed_slice_bounds))`.
+priv fn read_raw_ocf_block(
+    mut r: OcfReader,
+) -> Option<(u64, u64, u64)> fails { AvroError } {
+    let data: [u8] = r.data.view_of()
+    if r.pos >= data.len() {
+        return .None
+    }
+    let count_pos: u64 = r.pos
+    let raw_count: i64 = read_varint_i64(data, mut r.pos)?
+    if raw_count < 0i64 {
+        fail AvroError.NegativeLength { len: raw_count, at: count_pos }
+    }
+    let size_pos: u64 = r.pos
+    let raw_size: i64 = read_varint_i64(data, mut r.pos)?
+    if raw_size < 0i64 {
+        fail AvroError.NegativeLength { len: raw_size, at: size_pos }
+    }
+    let byte_size: u64 = raw_size.to_u64()
+    if byte_size > r.opts.max_allocation_bytes {
+        fail AvroError.MaxAllocationExceeded {
+            desired: byte_size,
+            max_bytes: r.opts.max_allocation_bytes,
+        }
+    }
+    if byte_size > data.len() - r.pos {
+        fail AvroError.UnexpectedEof { at: data.len() }
+    }
+    let payload_start: u64 = r.pos
+    let payload_end: u64 = r.pos + byte_size
+    r.pos = payload_end
+
+    if data.len() - r.pos < 16u64 {
+        fail AvroError.UnexpectedEof { at: r.pos }
+    }
+    for i in 0u64..16u64 {
+        if data[r.pos + i] != r.sync_marker[i] {
+            fail AvroError.SyncMarkerMismatch
+        }
+    }
+    r.pos += 16u64
+    r.blocks_read += 1u64
+    .Some((raw_count.to_u64(), payload_start, payload_end))
+}
+
+/// Validates that a block's declared `object_count` cannot trigger unbounded zero-width allocation.
+priv fn check_ocf_block_count(object_count: u64, decompressed_len: u64, max_bytes: u64) fails { AvroError } {
+    if object_count > decompressed_len {
+        let cap: u64 = max_bytes / ITEM_ALLOC_OVERHEAD
+        if object_count > cap {
+            fail AvroError.MaxAllocationExceeded {
+                desired: object_count * ITEM_ALLOC_OVERHEAD,
+                max_bytes,
+            }
+        }
+    }
+}
+
+/// Decodes one datum from the currently buffered block in `r`, advancing `r.block_pos` and
+/// decrementing `r.remaining_in_block`.
+priv fn decode_one_from_block(mut r: OcfReader) -> Value fails { AvroError } {
+    let bslice: [u8] = r.block_buf.view_of()
+    let remaining_before: u64 = bslice.len() - r.block_pos
+    let pos_before: u64 = r.block_pos
+    let item: Value = match r.reader_schema {
+        .Some(rs) => decode_prefix_with_resolution(r.writer_schema, rs, bslice, mut r.block_pos, r.opts)?,
+        .None => decode_prefix(r.writer_schema, bslice, mut r.block_pos, r.opts)?,
+    }
+    // Guard against non-progressing zero-width reads when unread bytes remain in block.
+    if remaining_before > 0u64 && r.block_pos == pos_before {
+        fail AvroError.InvalidHeader {
+            message: "OCF datum decode consumed 0 bytes from non-empty block",
+        }
+    }
+    r.remaining_in_block -= 1u64
+    item
+}
+
+/// Reads the next `Value` from an uncompressed (`"null"`) OCF reader, or `.None` at EOF.
+pub fn OcfReader.next(mut r: OcfReader) -> Option<Value> fails { AvroError } {
+    while r.remaining_in_block == 0u64 {
+        match read_raw_ocf_block(mut r)? {
+            .None => return .None,
+            .Some((count, start, end)) => {
+                let block_len: u64 = end - start
+                check_ocf_block_count(count, block_len, r.opts.max_allocation_bytes)?
+                r.block_buf = r.data.view_of()[start..end].to_vec()
+                r.block_pos = 0u64
+                r.remaining_in_block = count
+            },
+        }
+    }
+    .Some(decode_one_from_block(mut r)?)
+}
+
+/// Reads all remaining `Value`s from an uncompressed (`"null"`) OCF reader.
+pub fn OcfReader.read_all(mut r: OcfReader) -> Vec<Value> fails { AvroError } {
+    let out: Vec<Value> = Vec.new<Value>()
+    while true {
+        match r.next()? {
+            .Some(v) => out.push(move v),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Reads the next `Value` from an OCF reader using the active `CompressionCodec` layer
+/// (or identity when `"null"`), or `.None` at EOF.
+pub fn OcfReader.next_with_codec(mut r: OcfReader) -> Option<Value> needs { CompressionCodec } fails { AvroError } {
+    while r.remaining_in_block == 0u64 {
+        match read_raw_ocf_block(mut r)? {
+            .None => return .None,
+            .Some((count, start, end)) => {
+                let decompressed: Vec<u8> = if r.codec == "null" {
+                    r.data.view_of()[start..end].to_vec()
+                } else {
+                    CompressionCodec.decompress(
+                        r.data.view_of()[start..end],
+                        r.opts.max_allocation_bytes,
+                    )?
+                }
+                check_ocf_block_count(count, decompressed.len(), r.opts.max_allocation_bytes)?
+                r.block_buf = move decompressed
+                r.block_pos = 0u64
+                r.remaining_in_block = count
+            },
+        }
+    }
+    .Some(decode_one_from_block(mut r)?)
+}
+
+/// Reads all remaining `Value`s from a codec-compressed OCF reader.
+pub fn OcfReader.read_all_with_codec(mut r: OcfReader) -> Vec<Value> needs { CompressionCodec } fails { AvroError } {
+    let out: Vec<Value> = Vec.new<Value>()
+    while true {
+        match r.next_with_codec()? {
+            .Some(v) => out.push(move v),
+            .None => break,
+        }
+    }
+    out
+}

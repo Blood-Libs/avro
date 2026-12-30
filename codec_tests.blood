@@ -1,0 +1,421 @@
+/// Comprehensive Binary & JSON datum codec tests: ZigZag edge cases, all 14 Avro types,
+/// recursive values, negative array/map block counts, ISO-8859-1 bytes/fixed JSON encoding,
+/// logical type helpers, and malformed/DoS input rejection.
+namespace avro
+
+test "ZigZag + LEB128 exact byte vectors (avro-rs tests/io.rs) and min/max boundaries" {
+    let s_int: SchemaSet = SchemaSet.parse("\"int\"")?
+    let s_long: SchemaSet = SchemaSet.parse("\"long\"")?
+
+    let cases: [(i64, Vec<u8>); 9] = [
+        (0i64, [0x00u8]),
+        (-1i64, [0x01u8]),
+        (1i64, [0x02u8]),
+        (-2i64, [0x03u8]),
+        (2i64, [0x04u8]),
+        (-64i64, [0x7Fu8]),
+        (64i64, [0x80u8, 0x01u8]),
+        (8192i64, [0x80u8, 0x80u8, 0x01u8]),
+        (-8193i64, [0x81u8, 0x80u8, 0x01u8]),
+    ]
+    for i in 0u64..9u64 {
+        let n: i64 = cases[i].0
+        let enc_i: Vec<u8> = encode(s_int, .Int(n.to_i32()))?
+        assert enc_i == cases[i].1
+        assert decode(s_int, enc_i.view_of())? == .Int(n.to_i32())
+
+        let enc_l: Vec<u8> = encode(s_long, .Long(n))?
+        assert enc_l == cases[i].1
+        assert decode(s_long, enc_l.view_of())? == .Long(n)
+    }
+
+    // Extreme i32 bounds (max 5 bytes)
+    let min32_bytes: Vec<u8> = encode(s_int, .Int(std.i32.MIN))?
+    assert min32_bytes.len() == 5u64
+    assert min32_bytes == [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8]
+    assert decode(s_int, min32_bytes.view_of())? == .Int(std.i32.MIN)
+
+    let max32_bytes: Vec<u8> = encode(s_int, .Int(std.i32.MAX))?
+    assert max32_bytes.len() == 5u64
+    assert max32_bytes == [0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8]
+    assert decode(s_int, max32_bytes.view_of())? == .Int(std.i32.MAX)
+
+    // Extreme i64 bounds (max 10 bytes)
+    let min64_bytes: Vec<u8> = encode(s_long, .Long(std.i64.MIN))?
+    assert min64_bytes.len() == 10u64
+    assert min64_bytes == [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8]
+    assert decode(s_long, min64_bytes.view_of())? == .Long(std.i64.MIN)
+
+    let max64_bytes: Vec<u8> = encode(s_long, .Long(std.i64.MAX))?
+    assert max64_bytes.len() == 10u64
+    assert max64_bytes == [0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8]
+    assert decode(s_long, max64_bytes.view_of())? == .Long(std.i64.MAX)
+
+    // Decoding an out-of-range i64 into an `int` schema must fail with IntegerOverflow
+    let bad_int: Result<Value, AvroError> = try decode(s_int, max64_bytes.view_of())
+    assert bad_int is .Err(.IntegerOverflow { .. })
+
+    // 10th byte > 0x01 or > 10 bytes must fail InvalidVarint
+    let bad_varint: Result<Value, AvroError> = try decode(s_long, [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8])
+    assert bad_varint is .Err(.InvalidVarint { .. })
+}
+
+test "binary roundtrip for all 14 Avro types (avro-rs schemas_to_validate)" {
+    let pairs: Vec<(str, Value)> = [
+        ("\"null\"", .Null),
+        ("\"boolean\"", .Boolean(true)),
+        ("\"boolean\"", .Boolean(false)),
+        ("\"string\"", .String("adsfasdf09809dsf-=adsf café 🚀")),
+        ("\"bytes\"", .Bytes([0x00u8, 0x31u8, 0x32u8, 0x80u8, 0xFFu8])),
+        ("\"int\"", .Int(1234i32)),
+        ("\"long\"", .Long(1234567890123i64)),
+        ("\"float\"", .Float(1234.5f32)),
+        ("\"double\"", .Double(-98765.4321)),
+        ("{\"type\": \"fixed\", \"name\": \"Test\", \"size\": 4}", .Fixed([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])),
+        ("{\"type\": \"enum\", \"name\": \"Test\", \"symbols\": [\"A\", \"B\"]}", .Enum(1u32, "B")),
+        ("{\"type\": \"array\", \"items\": \"long\"}", .Array([.Long(1i64), .Long(3i64), .Long(2i64)])),
+        ("{\"type\": \"array\", \"items\": \"long\"}", .Array([])),
+        ("{\"type\": \"map\", \"values\": \"long\"}", .Map([("a", .Long(1i64)), ("b", .Long(3i64)), ("c", .Long(2i64))])),
+        ("{\"type\": \"map\", \"values\": \"long\"}", .Map([])),
+        ("[\"string\", \"null\", \"long\"]", .Union(1u32, .Null)),
+        ("[\"string\", \"null\", \"long\"]", .Union(2u32, .Long(-42i64))),
+        ("{\"type\": \"record\", \"name\": \"Test\", \"fields\": [{\"name\": \"f\", \"type\": \"long\"}]}", .Record([("f", .Long(1i64))])),
+    ]
+    for i in 0u64..pairs.len() {
+        let schema: SchemaSet = SchemaSet.parse(pairs[i].0)?
+        validate_value(schema, pairs[i].1)?
+        let encoded: Vec<u8> = encode(schema, pairs[i].1)?
+        let decoded: Value = decode(schema, encoded.view_of())?
+        assert value_bit_eq(decoded, pairs[i].1)
+    }
+
+    // Special IEEE-754 floats preserve exact bit patterns
+    let s_f32: SchemaSet = SchemaSet.parse("\"float\"")?
+    let f32_specials: [f32; 4] = [-0.0f32, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN]
+    for i in 0u64..4u64 {
+        let v: Value = .Float(f32_specials[i])
+        let b: Vec<u8> = encode(s_f32, v)?
+        assert b.len() == 4u64
+        assert value_bit_eq(decode(s_f32, b.view_of())?, v)
+    }
+
+    let s_f64: SchemaSet = SchemaSet.parse("\"double\"")?
+    let f64_specials: [f64; 4] = [-0.0, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN]
+    for i in 0u64..4u64 {
+        let v: Value = .Double(f64_specials[i])
+        let b: Vec<u8> = encode(s_f64, v)?
+        assert b.len() == 8u64
+        assert value_bit_eq(decode(s_f64, b.view_of())?, v)
+    }
+}
+
+test "recursive LinkedList and Tree binary + JSON roundtrip" {
+    let ll_schema: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Node",
+      "fields": [
+        {"name": "value", "type": "long"},
+        {"name": "next", "type": ["null", "Node"]}
+      ]
+    }
+    """)?
+    let node3: Value = .Record([("value", .Long(30i64)), ("next", .Union(0u32, .Null))])
+    let node2: Value = .Record([("value", .Long(20i64)), ("next", .Union(1u32, move node3))])
+    let node1: Value = .Record([("value", .Long(10i64)), ("next", .Union(1u32, move node2))])
+
+    validate_value(ll_schema, node1)?
+    let bin: Vec<u8> = encode(ll_schema, node1)?
+    let bin_dec: Value = decode(ll_schema, bin.view_of())?
+    assert bin_dec == node1
+
+    let js: str = to_json(ll_schema, node1)?
+    assert js == "{\"value\":10,\"next\":{\"Node\":{\"value\":20,\"next\":{\"Node\":{\"value\":30,\"next\":null}}}}}"
+    let js_dec: Value = from_json(ll_schema, js)?
+    assert js_dec == node1
+}
+
+test "arrays and maps with negative block counts and byte-size prefixes (Avro 1.11 spec)" {
+    // Array of ints: block 1 has negative count -3 with byte_size = 3 bytes (ints 10, 20, 30),
+    // block 2 has positive count +2 (ints -1, 64), terminated by 0.
+    let s_arr: SchemaSet = SchemaSet.parse("{\"type\": \"array\", \"items\": \"int\"}")?
+    let wire_arr: Vec<u8> = Vec.new<u8>()
+    let blk1: Vec<u8> = Vec.new<u8>()
+    write_varint_i32(mut blk1, 10i32)
+    write_varint_i32(mut blk1, 20i32)
+    write_varint_i32(mut blk1, 30i32)
+    // Negative block count (-3) + byte_size prefix
+    write_varint_i64(mut wire_arr, -3i64)
+    write_varint_i64(mut wire_arr, blk1.len().to_i64())
+    wire_arr.push_bytes(blk1.view_of())
+    // Positive block count (+2)
+    write_varint_i64(mut wire_arr, 2i64)
+    write_varint_i32(mut wire_arr, -1i32)
+    write_varint_i32(mut wire_arr, 64i32)
+    // Terminator 0
+    wire_arr.push(0u8)
+
+    let decoded_arr: Value = decode(s_arr, wire_arr.view_of())?
+    assert decoded_arr == .Array([.Int(10i32), .Int(20i32), .Int(30i32), .Int(-1i32), .Int(64i32)])
+
+    // Verify skip_datum jumps the entire multi-block negative+positive array cleanly!
+    let skip_pos: u64 = 0u64
+    skip_datum(s_arr, s_arr.root, wire_arr.view_of(), mut skip_pos, 0u64, DEFAULT_MAX_DEPTH)?
+    assert skip_pos == wire_arr.len()
+
+    // Map of longs with negative block count (-2) + byte-size prefix + positive block (+1) + 0
+    let s_map: SchemaSet = SchemaSet.parse("{\"type\": \"map\", \"values\": \"long\"}")?
+    let mblk: Vec<u8> = Vec.new<u8>()
+    write_varint_i64(mut mblk, 1i64)
+    mblk.push('a')
+    write_varint_i64(mut mblk, 100i64)
+    write_varint_i64(mut mblk, 1i64)
+    mblk.push('b')
+    write_varint_i64(mut mblk, -200i64)
+
+    let wire_map: Vec<u8> = Vec.new<u8>()
+    write_varint_i64(mut wire_map, -2i64)
+    write_varint_i64(mut wire_map, mblk.len().to_i64())
+    wire_map.push_bytes(mblk.view_of())
+    write_varint_i64(mut wire_map, 1i64)
+    write_varint_i64(mut wire_map, 1i64)
+    wire_map.push('c')
+    write_varint_i64(mut wire_map, 300i64)
+    wire_map.push(0u8)
+
+    let decoded_map: Value = decode(s_map, wire_map.view_of())?
+    assert decoded_map == .Map([("a", .Long(100i64)), ("b", .Long(-200i64)), ("c", .Long(300i64))])
+
+    // Mismatched negative block byte size must fail
+    let bad_blk: Vec<u8> = Vec.new<u8>()
+    write_varint_i64(mut bad_blk, -1i64)
+    write_varint_i64(mut bad_blk, 2i64) // claims 2 bytes, int 0 only consumes 1 byte
+    bad_blk.push(0u8)
+    bad_blk.push(0u8)
+    bad_blk.push(0u8)
+    let bad_res: Result<Value, AvroError> = try decode(s_arr, bad_blk.view_of())
+    assert bad_res is .Err(.InvalidHeader { .. })
+}
+
+test "Avro JSON datum codec: unions, ISO-8859-1 bytes/fixed (0..=255), defaults, and validation" {
+    // Full 0..=255 byte range lossless roundtrip through Avro ISO-8859-1 JSON string
+    let s_bytes: SchemaSet = SchemaSet.parse("\"bytes\"")?
+    let all_bytes: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for b in 0u64..256u64 {
+        all_bytes.push(b.to_u8())
+    }
+    let j_bytes: str = to_json(s_bytes, .Bytes(all_bytes.clone()))?
+    assert j_bytes.contains("\\u0000")
+    assert j_bytes.contains("\\u00ff")
+    let dec_bytes: Value = from_json(s_bytes, j_bytes)?
+    assert dec_bytes == .Bytes(all_bytes)
+
+    // Codepoint > U+00FF must fail for bytes/fixed
+    let bad_latin1: Result<Value, AvroError> = try from_json(s_bytes, "\"\\u0100\"")
+    assert bad_latin1 is .Err(.InvalidJsonDatum { .. })
+
+    // Fixed ISO-8859-1 JSON roundtrip
+    let s_fix: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"F2\", \"size\": 2}")?
+    let jf: str = to_json(s_fix, .Fixed([0xFFu8, 0x00u8]))?
+    assert jf == "\"\\u00ff\\u0000\""
+    assert from_json(s_fix, jf)? == .Fixed([0xFFu8, 0x00u8])
+
+    // Union JSON encoding: null bare, others wrapped with type or fullname
+    let s_union: SchemaSet = SchemaSet.parse("""
+    [
+      "null",
+      "string",
+      {"type": "record", "name": "com.acme.Box", "fields": [{"name": "v", "type": "int"}]}
+    ]
+    """)?
+    assert to_json(s_union, .Union(0u32, .Null))? == "null"
+    assert from_json(s_union, "null")? == .Union(0u32, .Null)
+    assert to_json(s_union, .Union(1u32, .String("ok")))? == "{\"string\":\"ok\"}"
+    assert from_json(s_union, "{\"string\":\"ok\"}")? == .Union(1u32, .String("ok"))
+    let box_val: Value = .Union(2u32, .Record([("v", .Int(7i32))]))
+    let j_box: str = to_json(s_union, box_val)?
+    assert j_box == "{\"com.acme.Box\":{\"v\":7}}"
+    assert from_json(s_union, j_box)? == box_val
+
+    // Missing field with default materialized in from_json
+    let s_rec: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Cfg",
+      "fields": [
+        {"name": "host", "type": "string"},
+        {"name": "port", "type": "int", "default": 8080}
+      ]
+    }
+    """)?
+    assert from_json(s_rec, "{\"host\":\"localhost\"}")? == .Record([("host", .String("localhost")), ("port", .Int(8080i32))])
+}
+
+test "logical type helpers (Duration, Decimal fixed sign-extension, UUID)" {
+    let dur: Duration = Duration.new(12u32, 30u32, 5000u32)
+    let fv: Value = dur.to_fixed_value()
+    let s_dur: SchemaSet = SchemaSet.parse("{\"type\": \"fixed\", \"name\": \"Dur\", \"size\": 12, \"logicalType\": \"duration\"}")?
+    let encoded: Vec<u8> = encode(s_dur, fv)?
+    let decoded: Value = decode(s_dur, encoded.view_of())?
+    assert Duration.from_value(decoded)? == dur
+
+    assert decimal_max_precision_for_fixed(1u32) == 2u32
+    assert decimal_max_precision_for_fixed(4u32) == 9u32
+    assert decimal_max_precision_for_fixed(8u32) == 18u32
+    assert decimal_max_precision_for_fixed(16u32) == 38u32
+
+    // Positive & negative big-endian two's complement sign extension
+    assert decimal_to_fixed_bytes([0x01u8, 0x02u8], 4u32)? == [0x00u8, 0x00u8, 0x01u8, 0x02u8]
+    assert decimal_to_fixed_bytes([0xFEu8], 4u32)? == [0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8]
+    let too_wide: Result<Vec<u8>, AvroError> = try decimal_to_fixed_bytes([1u8, 2u8, 3u8], 2u32)
+    assert too_wide is .Err(.ValidationError { .. })
+
+    assert is_valid_uuid_str("b2f1cf00-0434-013e-439a-125eb8485a5f")
+    assert !is_valid_uuid_str("not-a-uuid")
+    assert !is_valid_uuid_str("b2f1cf00-0434-013e-439a-125eb8485a5g")
+}
+
+test "malformed binary inputs, trailing bytes, recursion depth limit, and allocation budget" {
+    let s_bool: SchemaSet = SchemaSet.parse("\"boolean\"")?
+    assert (try decode(s_bool, [])).is_err()
+    assert (try decode(s_bool, [0x02u8])) is .Err(.InvalidBoolean { .. })
+    assert (try decode(s_bool, [0x01u8, 0x00u8])) is .Err(.TrailingBytes { .. })
+
+    let s_str: SchemaSet = SchemaSet.parse("\"string\"")?
+    // Negative length (-1 -> 0x01)
+    assert (try decode(s_str, [0x01u8])) is .Err(.NegativeLength { .. })
+    // Truncated string (declares 5 bytes -> 0x0A, provides 2)
+    assert (try decode(s_str, [0x0Au8, 0x41u8, 0x42u8])) is .Err(.UnexpectedEof { .. })
+    // Invalid UTF-8 (declares 2 bytes -> 0x04, bytes 0xFF 0xFE)
+    assert (try decode(s_str, [0x04u8, 0xFFu8, 0xFEu8])) is .Err(.InvalidUtf8 { .. })
+
+    // Invalid enum and union indices
+    let s_enum: SchemaSet = SchemaSet.parse("{\"type\": \"enum\", \"name\": \"E\", \"symbols\": [\"A\"]}")?
+    assert (try decode(s_enum, [0x02u8])) is .Err(.InvalidIndex { .. }) // index 1 out of len 1
+    let s_union: SchemaSet = SchemaSet.parse("[\"null\", \"int\"]")?
+    assert (try decode(s_union, [0x04u8])) is .Err(.InvalidIndex { .. }) // index 2 out of len 2
+
+    // Recursion depth cap enforcement on recursive LinkedList (avro-rs recursion_depth_deser)
+    let ll: SchemaSet = SchemaSet.parse("{\"type\": \"record\", \"name\": \"N\", \"fields\": [{\"name\": \"next\", \"type\": [\"null\", \"N\"]}]}")?
+    let deep: Value = .Record([("next", .Union(0u32, .Null))])
+    for _ in 0u64..10u64 {
+        deep = .Record([("next", .Union(1u32, move deep))])
+    }
+    let deep_bytes: Vec<u8> = encode(ll, deep)?
+    let tight_depth: DecodeOptions = DecodeOptions { max_depth: 8u64, max_allocation_bytes: DEFAULT_MAX_ALLOCATION_BYTES }
+    assert (try decode_with_options(ll, deep_bytes.view_of(), tight_depth)) is .Err(.MaxDepthExceeded { .. })
+    // Succeeds with sufficient depth
+    assert decode(ll, deep_bytes.view_of())? == deep
+
+    // Allocation budget enforcement against crafted huge array of nulls (100,000 items declared in 3 bytes!)
+    let s_null_arr: SchemaSet = SchemaSet.parse("{\"type\": \"array\", \"items\": \"null\"}")?
+    let bomb: Vec<u8> = Vec.new<u8>()
+    write_varint_i64(mut bomb, 100000i64)
+    bomb.push(0u8)
+    let tight_mem: DecodeOptions = DecodeOptions { max_depth: 128u64, max_allocation_bytes: 4096u64 }
+    assert (try decode_with_options(s_null_arr, bomb.view_of(), tight_mem)) is .Err(.MaxAllocationExceeded { .. })
+}
+
+test "union null positions (start, middle, end, none) and strict validate_value checks" {
+    let u_schemas: [str; 4] = [
+        "[\"int\", \"string\"]",
+        "[\"null\", \"int\", \"string\"]",
+        "[\"int\", \"null\", \"string\"]",
+        "[\"int\", \"string\", \"null\"]",
+    ]
+    for i in 0u64..4u64 {
+        let s: SchemaSet = SchemaSet.parse(u_schemas[i])?
+        let val: Value = if i == 0u64 {
+            .Union(1u32, .String("hi"))
+        } else if i == 1u64 {
+            .Union(0u32, .Null)
+        } else if i == 2u64 {
+            .Union(1u32, .Null)
+        } else {
+            .Union(2u32, .Null)
+        }
+        validate_value(s, val)?
+        assert decode(s, encode(s, val)?.view_of())? == val
+        assert from_json(s, to_json(s, val)?)? == val
+    }
+
+    // Strict validation failures (avro-rs test_type_exception + value mismatch matrix)
+    let rec_s: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "Pair",
+      "fields": [
+        {"name": "a", "type": "int"},
+        {"name": "b", "type": {"type": "fixed", "name": "F2", "size": 2}},
+        {"name": "c", "type": {"type": "enum", "name": "E2", "symbols": ["X", "Y"]}}
+      ]
+    }
+    """)?
+    // Wrong field type
+    assert (try validate_value(rec_s, .Record([("a", .String("bad")), ("b", .Fixed([1u8, 2u8])), ("c", .Enum(0u32, "X"))]))) is .Err(.ValidationError { .. })
+    // Wrong fixed size
+    assert (try validate_value(rec_s, .Record([("a", .Int(1i32)), ("b", .Fixed([1u8])), ("c", .Enum(0u32, "X"))]))) is .Err(.ValidationError { .. })
+    // Wrong enum symbol for index
+    assert (try validate_value(rec_s, .Record([("a", .Int(1i32)), ("b", .Fixed([1u8, 2u8])), ("c", .Enum(0u32, "Y"))]))) is .Err(.ValidationError { .. })
+    // Missing field
+    assert (try validate_value(rec_s, .Record([("a", .Int(1i32)), ("b", .Fixed([1u8, 2u8]))]))) is .Err(.ValidationError { .. })
+
+    // Value accessors & error formatting smoke checks
+    let good: Value = .Record([("a", .Int(7i32)), ("b", .Fixed([1u8, 2u8])), ("c", .Enum(1u32, "Y"))])
+    assert good.get_field("a") == .Some(.Int(7i32))
+    assert good.get_field("missing") is .None
+    let e_fmt: str = AvroError.SyncMarkerMismatch.format()
+    assert e_fmt.contains("sync marker")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_hot_paths_zero_alloc(
+    rabin_in: [u8],
+    varint_in: [u8],
+    skip_schema: SchemaSet,
+    skip_wire: [u8],
+    rec_val: Value,
+) -> u64 fails { AvroError } {
+    let fp: u64 = rabin_fingerprint_bytes(rabin_in)
+    let p: u64 = 0u64
+    let v: i64 = read_varint_i64(varint_in, mut p)?
+    let sp: u64 = 0u64
+    skip_datum(skip_schema, skip_schema.root, skip_wire, mut sp, 0u64, 16u64)?
+    let f_ok: u64 = if rec_val.get_field("id") is .Some(_) { 1u64 } else { 0u64 }
+    let zz: u64 = zigzag_decode_i64(zigzag_encode_i64(v)).to_u64()
+    fp ^ zz ^ sp ^ f_ok
+}
+
+test "zero-allocation budget proofs on Rabin LUT, ZigZag/varint decode, skip_datum, and field lookup" {
+    let schema: SchemaSet = SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "ZeroAllocRec",
+      "fields": [
+        {"name": "id", "type": "long"},
+        {"name": "flag", "type": "boolean"},
+        {"name": "score", "type": "double"},
+        {"name": "nums", "type": {"type": "array", "items": "int"}}
+      ]
+    }
+    """)?
+    let rec: Value = .Record([
+        ("id", .Long(-123456789i64)),
+        ("flag", .Boolean(true)),
+        ("score", .Double(3.5)),
+        ("nums", .Array([.Int(1i32), .Int(2i32), .Int(3i32)])),
+    ])
+    let wire: Vec<u8> = encode(schema, rec)?
+    let varint_buf: Vec<u8> = Vec.new<u8>()
+    write_varint_i64(mut varint_buf, -987654321i64)
+    let rabin_bytes: [u8] = "hello world"
+    let acc: u64 = check_hot_paths_zero_alloc(
+        rabin_bytes,
+        varint_buf.view_of(),
+        schema,
+        wire.view_of(),
+        rec,
+    )?
+    assert acc != 0u64
+}
+
