@@ -1,0 +1,29 @@
+# avro (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Apache Avro 1.11 schema arena, binary/JSON datum codec, schema resolution, Rabin 64-bit fingerprint, and OCF reader/writer
+
+- Version: v0.1.0
+- Package name: avro
+- Install: `blood pkg add github:Blood-Libs/avro@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/avro
+- Docs: https://blood-libs.github.io/avro/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.066 ms vs Rust 0.187 ms (2.83x Rust/Blood)
+- WASM32: Blood 0.120 ms vs Rust 0.322 ms
+- Native ELF: Blood 404.1 KiB vs Rust 865.1 KiB (-53%)
+- Peak RSS: Blood 1936 KiB vs Rust 2824 KiB (-31%)
+
+## Modules (8 source files, 6680 LOC, 47 pub fn)
+- `binary.blood` (786 LOC, 16 pub fn, 0 pub types)
+- `error.blood` (131 LOC, 0 pub fn, 4 pub types)
+- `json_codec.blood` (632 LOC, 3 pub fn, 0 pub types)
+- `ocf.blood` (569 LOC, 0 pub fn, 4 pub types)
+- `rabin.blood` (243 LOC, 13 pub fn, 4 pub types)
+- `resolve.blood` (754 LOC, 6 pub fn, 1 pub types)
+- `schema.blood` (1569 LOC, 3 pub fn, 8 pub types)
+- `value.blood` (523 LOC, 6 pub fn, 2 pub types)
